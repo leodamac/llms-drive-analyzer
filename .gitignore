@@ -1,0 +1,10 @@
+/target
+/data
+/output
+/web/node_modules
+*.pdb
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+Thumbs.db
