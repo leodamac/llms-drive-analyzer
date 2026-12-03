@@ -34,5 +34,9 @@ By default, `drive-analyzer` uses `./data` if present, `<exe_dir>/data` if prese
 
 ## CI/CD & Releases
 
-- **CI (`.github/workflows/ci.yml`)**: Runs on every push to `main` and pull request on `windows-latest` — rebuilds `web/` assets, enforces `cargo clippy --all-targets -- -D warnings`, runs `cargo test --verbose`, builds `--release`, and uploads `drive-analyzer.exe` as a workflow artifact.
-- **Release (`.github/workflows/release.yml`)**: Triggers on version tags (`v*`) or manual dispatch — tests, builds `--release`, and publishes a GitHub Release with `drive-analyzer-windows-x64.zip` and `SHA256SUMS.txt`.
+- **Tag-only Build & Release (`.github/workflows/release.yml`)**: Runs **only** when a version tag matching `v*` is pushed (`windows-latest`) — rebuilds `web/` assets, enforces `cargo clippy --all-targets -- -D warnings`, runs `cargo test --verbose`, builds `--release`, and publishes a GitHub Release with `drive-analyzer-windows-x64.zip` and `SHA256SUMS.txt`.
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
