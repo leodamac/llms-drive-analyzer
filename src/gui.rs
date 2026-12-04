@@ -9,6 +9,7 @@ use crate::cleaner::{
     SharedCleanProgress,
 };
 use crate::llm::{request_proposals, LlmRequest};
+use crate::logger;
 use crate::model::{CleanupProposal, FolderEntry, FolderIndex, ScanProgress, ScanSnapshot};
 use crate::platform::format_unix_ts;
 use crate::proposals::{
@@ -80,7 +81,7 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 pub fn run_native_gui(data_dir: PathBuf) -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Drive Analyzer (Rust + BLAKE3)")
+        .with_title("Drive Analyzer")
         .with_inner_size([1380.0, 860.0])
         .with_min_inner_size([960.0, 620.0]);
     if let Some(icon) = load_app_icon() {
@@ -97,11 +98,20 @@ pub fn run_native_gui(data_dir: PathBuf) -> Result<()> {
         options,
         Box::new(move |cc| {
             let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = Color32::from_rgb(15, 18, 25);
-            visuals.window_fill = Color32::from_rgb(22, 27, 38);
-            visuals.extreme_bg_color = Color32::from_rgb(11, 14, 20);
+            visuals.panel_fill = Color32::from_rgb(13, 17, 23);
+            visuals.window_fill = Color32::from_rgb(20, 25, 35);
+            visuals.extreme_bg_color = Color32::from_rgb(9, 12, 17);
+            visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+            visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+            visuals.widgets.active.corner_radius = CornerRadius::same(6);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(DriveAnalyzerApp::new(data_dir)))
+
+            let mut style = (*cc.egui_ctx.style()).clone();
+            style.spacing.button_padding = egui::vec2(12.0, 6.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            cc.egui_ctx.set_style(style);
+
+            Ok(Box::new(DriveAnalyzerApp::new(&cc.egui_ctx, data_dir)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {}", e))
@@ -152,14 +162,24 @@ struct DriveAnalyzerApp {
     available_update: Option<ReleaseInfo>,
     update_modal_open: bool,
     update_install_state: Arc<Mutex<UpdateInstallState>>,
+
+    // Brand texture
+    brand_icon: Option<egui::TextureHandle>,
 }
 
 impl DriveAnalyzerApp {
-    fn new(data_dir: PathBuf) -> Self {
+    fn new(ctx: &egui::Context, data_dir: PathBuf) -> Self {
         updater::cleanup_stale_backup_exe();
         let snapshot = load_snapshot(&data_dir);
         let folder_index = load_folder_index(&data_dir);
         let proposals = load_proposals(&data_dir);
+        let brand_icon = load_app_icon().map(|icon| {
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            ctx.load_texture("brand_icon", img, egui::TextureOptions::LINEAR)
+        });
 
         let mut app = Self {
             data_dir,
@@ -200,6 +220,7 @@ impl DriveAnalyzerApp {
             available_update: None,
             update_modal_open: false,
             update_install_state: Arc::new(Mutex::new(UpdateInstallState::default())),
+            brand_icon,
         };
         app.start_update_check(false);
         app
@@ -215,6 +236,7 @@ impl DriveAnalyzerApp {
         if !self.scan_progress.try_start(roots.len(), 0) {
             return;
         }
+        logger::info(&format!("Starting drive scan for roots: {:?}", roots));
         self.banner = None;
         self.was_scanning = true;
         let data_dir = self.data_dir.clone();
@@ -336,11 +358,16 @@ impl DriveAnalyzerApp {
         } else if self.was_scanning {
             self.was_scanning = false;
             if let Some((snap, idx, props)) = self.scan_result_ready.lock().take() {
+                logger::info(&format!(
+                    "Drive scan completed ({} proposals loaded)",
+                    props.len()
+                ));
                 self.snapshot = Some(snap);
                 self.folder_index = Some(idx);
                 self.proposals = props;
                 self.banner = Some(("Drive scan complete!".to_string(), false));
             } else if let Some(err) = scan_st.last_error {
+                logger::error(&format!("Drive scan failed: {}", err));
                 self.banner = Some((format!("Scan failed: {}", err), true));
             }
         }
@@ -368,10 +395,12 @@ impl DriveAnalyzerApp {
         };
         if let Some((ok_msg, err_msg)) = llm_done {
             if let Some(m) = ok_msg {
+                logger::info(&format!("AI assistant completed: {}", m));
                 self.proposals = load_proposals(&self.data_dir);
                 self.banner = Some((m, false));
                 self.llm_open = false;
             } else if let Some(e) = err_msg {
+                logger::error(&format!("AI assistant failed: {}", e));
                 self.banner = Some((format!("LLM error: {}", e), true));
             }
         }
@@ -391,6 +420,11 @@ impl DriveAnalyzerApp {
         if let Some((manual, Some(res))) = update_done {
             match res {
                 Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                    logger::info(&format!(
+                        "Update available: v{} -> v{}",
+                        updater::CURRENT_VERSION,
+                        info.version
+                    ));
                     self.available_update = Some(info.clone());
                     let prefs = updater::load_update_prefs(&self.data_dir);
                     if manual || prefs.skipped_version.as_deref() != Some(info.version.as_str()) {
@@ -398,6 +432,11 @@ impl DriveAnalyzerApp {
                     }
                 }
                 Ok(UpdateCheckOutcome::UpToDate { latest_version }) => {
+                    logger::info(&format!(
+                        "Update check complete: up to date (v{}, latest v{})",
+                        updater::CURRENT_VERSION,
+                        latest_version
+                    ));
                     self.available_update = None;
                     if manual {
                         self.banner = Some((
@@ -411,6 +450,7 @@ impl DriveAnalyzerApp {
                     }
                 }
                 Err(err) => {
+                    logger::warn(&format!("Update check failed: {}", err));
                     if manual {
                         self.banner = Some((format!("Update check failed: {}", err), true));
                     }
@@ -426,6 +466,7 @@ impl DriveAnalyzerApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
         if ready_to_exit {
+            logger::info("Update staged; closing window to complete self-replace and restart.");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -462,8 +503,10 @@ impl eframe::App for DriveAnalyzerApp {
         egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
+                if let Some(tex) = &self.brand_icon {
+                    ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(24.0, 24.0)));
+                }
                 ui.heading(RichText::new("Drive Analyzer").strong().color(Color32::WHITE));
-                pill(ui, "Rust + BLAKE3", Color32::from_rgb(251, 146, 60));
                 pill(ui, &format!("v{}", updater::CURRENT_VERSION), MUTED);
                 if let Some(rel) = self.available_update.clone() {
                     if ui
@@ -492,9 +535,23 @@ impl eframe::App for DriveAnalyzerApp {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let scan_btn = egui::Button::new(
+                        RichText::new("Scan Drives")
+                            .strong()
+                            .color(Color32::from_rgb(8, 18, 38)),
+                    )
+                    .fill(ACCENT);
                     if ui
-                        .add(egui::Button::new(RichText::new("Connect LLM").color(Color32::from_rgb(8, 18, 38))).fill(ACCENT))
-                        .on_hover_text("Analyze & propose cleanups using Ollama, OpenAI, or Gemini")
+                        .add_enabled(!scan_st.running, scan_btn)
+                        .on_hover_text("Scan C:\\ and D:\\ read-only to analyze space and duplicates")
+                        .clicked()
+                    {
+                        self.start_scan(vec![r"C:\".to_string(), r"D:\".to_string()]);
+                    }
+
+                    if ui
+                        .button("AI Assistant")
+                        .on_hover_text("Analyze scan results and propose cleanups with AI")
                         .clicked()
                     {
                         self.llm_open = !self.llm_open;
@@ -502,24 +559,31 @@ impl eframe::App for DriveAnalyzerApp {
 
                     if self.available_update.is_none() {
                         let checking = self.update_check_job.lock().running;
-                        let chk_btn = egui::Button::new(if checking { "Checking..." } else { "Check Updates" });
+                        let chk_btn = egui::Button::new(if checking { "Checking..." } else { "Updates" });
                         if ui
                             .add_enabled(!checking, chk_btn)
-                            .on_hover_text("Check GitHub Releases for a newer version")
+                            .on_hover_text("Check for newer Drive Analyzer releases")
                             .clicked()
                         {
                             self.start_update_check(true);
                         }
                     }
 
-                    let scan_btn = egui::Button::new("Re-Scan C:\\ & D:\\");
-                    if ui.add_enabled(!scan_st.running, scan_btn).clicked() {
-                        self.start_scan(vec![r"C:\".to_string(), r"D:\".to_string()]);
+                    if ui
+                        .button("Logs")
+                        .on_hover_text("Open application log file in Explorer")
+                        .clicked()
+                    {
+                        if let Some(log_path) = logger::log_file_path() {
+                            reveal_in_explorer(&log_path.to_string_lossy());
+                        } else {
+                            self.banner = Some(("Log file is not initialized yet.".to_string(), true));
+                        }
                     }
 
                     if ui
                         .button("Refresh")
-                        .on_hover_text("Reload snapshot & proposals from disk (picks up Antigravity MCP proposals)")
+                        .on_hover_text("Reload latest scan data and cleanup plan from disk")
                         .clicked()
                     {
                         self.reload_from_disk();
@@ -588,11 +652,11 @@ impl eframe::App for DriveAnalyzerApp {
             // Tabs
             ui.horizontal_wrapped(|ui| {
                 for (t, label) in [
-                    (Tab::Proposals, "What We Can Do (Proposals & AI)"),
-                    (Tab::Overview, "Overview & Space"),
+                    (Tab::Proposals, "Cleanup Plan"),
+                    (Tab::Overview, "Overview"),
                     (Tab::Explorer, "Folder Explorer"),
                     (Tab::Duplicates, "Duplicates"),
-                    (Tab::Caches, "Caches & Redundancies"),
+                    (Tab::Caches, "Caches & Temp"),
                 ] {
                     let selected = self.tab == t;
                     let text = if selected {
@@ -630,11 +694,47 @@ impl eframe::App for DriveAnalyzerApp {
 }
 
 impl DriveAnalyzerApp {
-    fn render_kpis(&self, ui: &mut egui::Ui) {
+    fn render_kpis(&mut self, ui: &mut egui::Ui) {
         let Some(s) = &self.snapshot else {
+            let scan_running = self.scan_progress.snapshot().running;
+            let mut trigger_scan = false;
             card_frame(BORDER).show(ui, |ui| {
-                ui.label(RichText::new("No scan loaded yet. Click 'Re-Scan C:\\ & D:\\' above to scan your drives.").color(MUTED));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.brand_icon {
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(48.0, 48.0)));
+                        ui.add_space(8.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Analyze & Reclaim Disk Space")
+                                .size(17.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Run a fast, read-only scan across your drives to find safe caches, oversized folders, and exact duplicate files. Nothing is deleted without your explicit confirmation.",
+                            )
+                            .color(MUTED),
+                        );
+                        ui.add_space(6.0);
+                        let cta = egui::Button::new(
+                            RichText::new("Start Drive Scan (C:\\ & D:\\)")
+                                .strong()
+                                .color(Color32::from_rgb(8, 18, 38)),
+                        )
+                        .fill(ACCENT);
+                        if ui.add_enabled(!scan_running, cta).clicked() {
+                            trigger_scan = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
             });
+            if trigger_scan {
+                self.start_scan(vec![r"C:\".to_string(), r"D:\".to_string()]);
+            }
             return;
         };
         let total_used: u64 = s.drives.iter().map(|d| d.used_bytes).sum();
@@ -658,13 +758,13 @@ impl DriveAnalyzerApp {
             (
                 "CROSS-DRIVE DUPS",
                 fmt_bytes(s.summary.cross_drive_user_dup_bytes),
-                "Exact BLAKE3 matches on C: & D:".to_string(),
+                "Identical files found across drives".to_string(),
                 ACCENT,
             ),
             (
                 "SAME-DRIVE DUPS",
                 fmt_bytes(s.summary.same_drive_user_dup_bytes),
-                "Exact BLAKE3 matches on same drive".to_string(),
+                "Identical files on the same drive".to_string(),
                 PURPLE,
             ),
             (
@@ -1218,7 +1318,7 @@ impl DriveAnalyzerApp {
                 vec![db],
                 Some(da.clone()),
                 sb,
-                format!("Shares {} exact BLAKE3 files with {}.", sf, da),
+                format!("Shares {} identical files with {}.", sf, da),
                 None,
                 "user".to_string(),
             );
@@ -1500,6 +1600,11 @@ impl DriveAnalyzerApp {
         }
 
         if execute_now {
+            logger::info(&format!(
+                "Executing cleanup for {} proposal(s) (permanent={})",
+                modal.proposals.len(),
+                modal.permanent
+            ));
             self.was_cleaning = true;
             self.show_clean_summary = false;
             execute_proposals_bg(
@@ -1549,7 +1654,7 @@ impl DriveAnalyzerApp {
         let mut open = self.llm_open;
         let running = { self.llm_job.lock().running };
 
-        egui::Window::new("Connect LLM — Analyze & Propose")
+        egui::Window::new("AI Cleanup Assistant")
             .default_width(540.0)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -1646,13 +1751,13 @@ impl DriveAnalyzerApp {
                         .unwrap_or(&release.published_at)
                         .to_string()
                 };
-                let size_str = if release.zip_size > 0 {
-                    fmt_bytes(release.zip_size)
+                let size_str = if release.exe_size > 0 {
+                    fmt_bytes(release.exe_size)
                 } else {
                     "Unknown size".to_string()
                 };
                 ui.label(
-                    RichText::new(format!("Published: {}  •  Package: {}", published, size_str))
+                    RichText::new(format!("Published: {}  •  Binary: {}", published, size_str))
                         .small()
                         .color(MUTED),
                 );
@@ -1689,7 +1794,7 @@ impl DriveAnalyzerApp {
                 }
 
                 ui.horizontal_wrapped(|ui| {
-                    let can_install = !install_st.running && release.zip_download_url.is_some();
+                    let can_install = !install_st.running && release.exe_download_url.is_some();
                     let install_btn = egui::Button::new(
                         RichText::new("Update Now & Restart")
                             .strong()
@@ -1724,6 +1829,7 @@ impl DriveAnalyzerApp {
             });
 
         if start_install {
+            logger::info(&format!("Installing update v{}...", release.version));
             {
                 let mut st = self.update_install_state.lock();
                 st.error = None;
@@ -1773,8 +1879,8 @@ fn render_scan_progress_panel(ui: &mut egui::Ui, st: &crate::model::ScanStatus) 
         ui.horizontal(|ui| {
             let label = match st.phase.as_str() {
                 "scanning" => "SCANNING DRIVES",
-                "hashing_partial" => "PARTIAL BLAKE3",
-                "hashing_full" => "FULL BLAKE3",
+                "hashing_partial" => "QUICK CHECK",
+                "hashing_full" => "DEEP VERIFY",
                 "analyzing" => "ANALYZING",
                 "saving" => "SAVING",
                 "error" => "ERROR",

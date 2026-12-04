@@ -18,8 +18,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/rimacias/drive-analyzer/releases/latest";
-const WINDOWS_ZIP_ASSET_NAME: &str = "drive-analyzer-windows-x64.zip";
-const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+const WINDOWS_EXE_ASSET_NAME: &str = "drive-analyzer.exe";
 const UPDATE_PREFS_FILE: &str = "update_prefs.json";
 
 #[cfg(windows)]
@@ -35,9 +34,9 @@ pub struct ReleaseInfo {
     pub body: String,
     pub html_url: String,
     pub published_at: String,
-    pub zip_download_url: Option<String>,
-    pub zip_size: u64,
-    pub checksums_download_url: Option<String>,
+    pub exe_download_url: Option<String>,
+    pub exe_size: u64,
+    pub exe_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,31 +110,18 @@ pub fn is_trusted_github_url(url: &str) -> bool {
         || u.starts_with("https://api.github.com/")
 }
 
-/// Parse a `SHA256SUMS.txt` file and return the lowercase 64-char hex digest for `asset_name`.
-pub fn parse_sha256_for_asset(sums_content: &str, asset_name: &str) -> Option<String> {
-    let target = asset_name.trim();
-    for line in sums_content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let hash = parts.next()?.trim();
-        let rest = parts.next()?.trim().trim_start_matches('*').trim();
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let file_match = rest == target
-            || Path::new(rest)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n == target)
-                .unwrap_or(false);
-        if file_match {
-            return Some(hash.to_ascii_lowercase());
-        }
+/// Parse GitHub's native release asset `digest` field (e.g. `sha256:<64-hex>`)
+/// and return the lowercase 64-character hex digest.
+pub fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))?;
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
     }
-    None
 }
 
 /// Parse the GitHub `/releases/latest` JSON payload into a validated [`ReleaseInfo`].
@@ -176,9 +162,9 @@ pub fn parse_github_release_json(raw: &str) -> Result<ReleaseInfo> {
         .to_string();
     let published_at = val["published_at"].as_str().unwrap_or("").to_string();
 
-    let mut zip_download_url = None;
-    let mut zip_size = 0u64;
-    let mut checksums_download_url = None;
+    let mut exe_download_url = None;
+    let mut exe_size = 0u64;
+    let mut exe_sha256 = None;
 
     if let Some(assets) = val["assets"].as_array() {
         for asset in assets {
@@ -192,11 +178,10 @@ pub fn parse_github_release_json(raw: &str) -> Result<ReleaseInfo> {
             else {
                 continue;
             };
-            if asset_name == WINDOWS_ZIP_ASSET_NAME {
-                zip_download_url = Some(dl_url.to_string());
-                zip_size = asset["size"].as_u64().unwrap_or(0);
-            } else if asset_name == CHECKSUMS_ASSET_NAME {
-                checksums_download_url = Some(dl_url.to_string());
+            if asset_name == WINDOWS_EXE_ASSET_NAME {
+                exe_download_url = Some(dl_url.to_string());
+                exe_size = asset["size"].as_u64().unwrap_or(0);
+                exe_sha256 = asset["digest"].as_str().and_then(parse_sha256_digest);
             }
         }
     }
@@ -208,9 +193,9 @@ pub fn parse_github_release_json(raw: &str) -> Result<ReleaseInfo> {
         body,
         html_url,
         published_at,
-        zip_download_url,
-        zip_size,
-        checksums_download_url,
+        exe_download_url,
+        exe_size,
+        exe_sha256,
     })
 }
 
@@ -336,28 +321,6 @@ fn compute_file_sha256(path: &Path) -> Result<String> {
         .to_ascii_lowercase())
 }
 
-fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<()> {
-    let zip_q = ps_single_quote(&zip_path.to_string_lossy());
-    let dest_q = ps_single_quote(&dest_dir.to_string_lossy());
-    let script = format!(
-        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-        zip_q, dest_q
-    );
-    let output = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("Failed to invoke powershell.exe for Expand-Archive")?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        bail!("Failed to extract update archive: {}", err.trim());
-    }
-    Ok(())
-}
-
 fn check_dir_writable(dir: &Path) -> Result<()> {
     let probe = dir.join(format!(".drive-analyzer-write-test-{}", std::process::id()));
     fs::write(&probe, b"ok").with_context(|| {
@@ -377,6 +340,7 @@ fn set_install_progress(state: &Arc<Mutex<UpdateInstallState>>, stage: &str, mes
 }
 
 fn set_install_error(state: &Arc<Mutex<UpdateInstallState>>, err: &str) {
+    crate::logger::error(&format!("Update install failed: {}", err));
     let mut st = state.lock();
     st.running = false;
     st.stage = "error".to_string();
@@ -397,7 +361,7 @@ pub fn check_for_update() -> Result<UpdateCheckOutcome> {
     }
 }
 
-/// Download, verify SHA-256, extract, and launch a detached helper that replaces
+/// Download, verify SHA-256, and launch a detached helper that replaces
 /// the running executable and restarts Drive Analyzer once the process exits.
 pub fn install_update_bg(release: ReleaseInfo, state: Arc<Mutex<UpdateInstallState>>) {
     {
@@ -420,15 +384,15 @@ pub fn install_update_bg(release: ReleaseInfo, state: Arc<Mutex<UpdateInstallSta
 }
 
 fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallState>>) -> Result<()> {
-    let zip_url = release
-        .zip_download_url
+    let exe_url = release
+        .exe_download_url
         .as_deref()
         .filter(|u| is_trusted_github_url(u))
         .ok_or_else(|| {
             anyhow!(
                 "Release {} does not contain a valid {} asset.",
                 release.tag_name,
-                WINDOWS_ZIP_ASSET_NAME
+                WINDOWS_EXE_ASSET_NAME
             )
         })?;
 
@@ -449,57 +413,38 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
     }
     fs::create_dir_all(&staging_dir).context("Failed to create temporary update folder")?;
 
-    let zip_path = staging_dir.join(WINDOWS_ZIP_ASSET_NAME);
+    let new_exe = staging_dir.join(WINDOWS_EXE_ASSET_NAME);
     set_install_progress(
         state,
         "downloading",
-        &format!("Downloading v{} ({})...", release.version, WINDOWS_ZIP_ASSET_NAME),
+        &format!("Downloading v{} ({})...", release.version, WINDOWS_EXE_ASSET_NAME),
     );
-    curl_download_file(zip_url, &zip_path, 180)?;
+    curl_download_file(exe_url, &new_exe, 180)?;
 
-    if let Some(sums_url) = release
-        .checksums_download_url
-        .as_deref()
-        .filter(|u| is_trusted_github_url(u))
-    {
-        set_install_progress(state, "verifying", "Verifying SHA-256 checksum...");
-        let sums_text = curl_get_text(sums_url, 20)?;
-        let expected = parse_sha256_for_asset(&sums_text, WINDOWS_ZIP_ASSET_NAME).ok_or_else(|| {
-            anyhow!(
-                "Could not find {} checksum in {}",
-                WINDOWS_ZIP_ASSET_NAME,
-                CHECKSUMS_ASSET_NAME
-            )
-        })?;
-        let actual = compute_file_sha256(&zip_path)?;
+    if let Some(expected) = release.exe_sha256.as_deref() {
+        set_install_progress(state, "verifying", "Verifying SHA-256 digest...");
+        let actual = compute_file_sha256(&new_exe)?;
         if actual != expected {
             bail!(
                 "SHA-256 mismatch for {} (expected {}, got {})",
-                WINDOWS_ZIP_ASSET_NAME,
+                WINDOWS_EXE_ASSET_NAME,
                 expected,
                 actual
             );
         }
     }
 
-    set_install_progress(state, "extracting", "Extracting update archive...");
-    let extracted_dir = staging_dir.join("extracted");
-    fs::create_dir_all(&extracted_dir)?;
-    extract_zip_archive(&zip_path, &extracted_dir)?;
-
-    let new_exe = extracted_dir.join("drive-analyzer.exe");
     let new_meta = fs::metadata(&new_exe).with_context(|| {
         format!(
-            "Extracted archive did not contain drive-analyzer.exe at {}",
+            "Downloaded executable was not found at {}",
             new_exe.display()
         )
     })?;
     if new_meta.len() < 100 * 1024 {
-        bail!("Extracted executable looks invalid (too small: {} bytes)", new_meta.len());
+        bail!("Downloaded executable looks invalid (too small: {} bytes)", new_meta.len());
     }
 
     set_install_progress(state, "launching", "Launching installer helper...");
-    let new_readme = extracted_dir.join("README.md");
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
     let args_json = serde_json::to_string(&cli_args)?;
 
@@ -508,7 +453,6 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
     [int]$OldPid,
     [string]$SourceExe,
     [string]$TargetExe,
-    [string]$SourceReadme,
     [string]$StagingDir,
     [string]$ArgsJson
 )
@@ -543,14 +487,6 @@ for ($i = 0; $i -lt 20; $i++) {
 if (-not $replaced) {
     exit 1
 }
-
-try {
-    $targetDir = Split-Path -Parent $TargetExe
-    $targetReadme = Join-Path $targetDir "README.md"
-    if ((Test-Path -LiteralPath $SourceReadme) -and (Test-Path -LiteralPath $targetReadme)) {
-        Copy-Item -LiteralPath $SourceReadme -Destination $targetReadme -Force -ErrorAction SilentlyContinue
-    }
-} catch {}
 
 $cliArgs = @()
 if ($ArgsJson -and $ArgsJson.Trim() -ne "[]") {
@@ -594,8 +530,6 @@ Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContin
         .arg(&new_exe)
         .arg("-TargetExe")
         .arg(&cur_exe)
-        .arg("-SourceReadme")
-        .arg(&new_readme)
         .arg("-StagingDir")
         .arg(&staging_dir)
         .arg("-ArgsJson")
@@ -640,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_github_release_extracts_zip_and_checksums() {
+    fn parse_github_release_extracts_exe_and_digest() {
         let json = r#"{
             "tag_name": "v0.2.0",
             "name": "Drive Analyzer v0.2.0",
@@ -651,19 +585,15 @@ mod tests {
             "prerelease": false,
             "assets": [
                 {
-                    "name": "drive-analyzer-windows-x64.zip",
+                    "name": "drive-analyzer.exe",
                     "size": 1234567,
-                    "browser_download_url": "https://github.com/rimacias/drive-analyzer/releases/download/v0.2.0/drive-analyzer-windows-x64.zip"
+                    "digest": "sha256:ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+                    "browser_download_url": "https://github.com/rimacias/drive-analyzer/releases/download/v0.2.0/drive-analyzer.exe"
                 },
                 {
-                    "name": "SHA256SUMS.txt",
-                    "size": 98,
-                    "browser_download_url": "https://github.com/rimacias/drive-analyzer/releases/download/v0.2.0/SHA256SUMS.txt"
-                },
-                {
-                    "name": "evil.zip",
+                    "name": "evil.exe",
                     "size": 100,
-                    "browser_download_url": "https://evil.example.com/evil.zip"
+                    "browser_download_url": "https://evil.example.com/evil.exe"
                 }
             ]
         }"#;
@@ -673,9 +603,12 @@ mod tests {
         assert_eq!(info.version, "0.2.0");
         assert_eq!(info.name, "Drive Analyzer v0.2.0");
         assert_eq!(info.body, "Added auto-updater");
-        assert_eq!(info.zip_size, 1_234_567);
-        assert!(info.zip_download_url.is_some());
-        assert!(info.checksums_download_url.is_some());
+        assert_eq!(info.exe_size, 1_234_567);
+        assert!(info.exe_download_url.is_some());
+        assert_eq!(
+            info.exe_sha256.as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        );
 
         let draft_json = r#"{"tag_name":"v0.2.1","draft":true,"prerelease":false,"html_url":"https://github.com/rimacias/drive-analyzer/releases/tag/v0.2.1"}"#;
         assert!(parse_github_release_json(draft_json).is_err());
@@ -688,20 +621,26 @@ mod tests {
     }
 
     #[test]
-    fn parse_sha256_for_asset_matches_standard_and_star_format() {
-        let standard = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  drive-analyzer-windows-x64.zip\n";
+    fn parse_sha256_digest_validates_prefix_and_hex() {
         assert_eq!(
-            parse_sha256_for_asset(standard, WINDOWS_ZIP_ASSET_NAME).as_deref(),
-            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
-        );
-
-        let star = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *dist/drive-analyzer-windows-x64.zip\n";
-        assert_eq!(
-            parse_sha256_for_asset(star, WINDOWS_ZIP_ASSET_NAME).as_deref(),
+            parse_sha256_digest("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
-
-        assert_eq!(parse_sha256_for_asset("short  drive-analyzer-windows-x64.zip", WINDOWS_ZIP_ASSET_NAME), None);
+        assert_eq!(
+            parse_sha256_digest("SHA256:ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789")
+                .as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        );
+        assert_eq!(
+            parse_sha256_digest("md5:0123456789abcdef0123456789abcdef"),
+            None
+        );
+        assert_eq!(parse_sha256_digest("sha256:short"), None);
+        assert_eq!(
+            parse_sha256_digest("sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            None
+        );
     }
 
     #[test]

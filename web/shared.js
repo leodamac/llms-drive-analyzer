@@ -118,15 +118,14 @@ export function createDriveDashboard(rootEl, adapter) {
       <div class="topbar">
         <div class="brand">
           <h1>Drive Analyzer</h1>
-          <span class="badge-rust">Rust + BLAKE3</span>
           ${state.data?.generated_at ? `<span class="muted">Scanned ${esc(state.data.generated_at.slice(0, 19).replace('T', ' '))}</span>` : ''}
         </div>
         <div class="actions">
           <input id="filterInput" type="search" placeholder="Filter current view..." value="${esc(state.filter)}" />
           <button id="btnRefresh" ${state.busy ? 'disabled' : ''}>Refresh</button>
-          ${adapter.capabilities?.canScan ? `<button id="btnScan" ${scanBusy ? 'disabled' : ''}>Re-Scan C:\\ &amp; D:\\</button>` : ''}
+          ${adapter.capabilities?.canScan ? `<button id="btnScan" ${scanBusy ? 'disabled' : ''}>Scan Drives</button>` : ''}
           ${canMsg ? `<button id="btnAskAgy" class="primary">Ask Antigravity to Propose</button>` : ''}
-          ${adapter.capabilities?.canLlm ? `<button id="btnToggleLlm" class="primary" title="Connect local Ollama, OpenAI, or Google Gemini">Connect LLM</button>` : ''}
+          ${adapter.capabilities?.canLlm ? `<button id="btnToggleLlm" class="primary" title="Analyze and propose cleanups with AI">AI Assistant</button>` : ''}
         </div>
       </div>
     `;
@@ -145,8 +144,8 @@ export function createDriveDashboard(rootEl, adapter) {
     const pct = Math.max(0, Math.min(100, Number(st.percent || 0)));
     const phaseLabels = {
       scanning: 'SCANNING DRIVES',
-      hashing_partial: 'PARTIAL BLAKE3',
-      hashing_full: 'FULL BLAKE3',
+      hashing_partial: 'QUICK CHECK',
+      hashing_full: 'DEEP VERIFY',
       analyzing: 'ANALYZING',
       saving: 'SAVING',
       done: 'COMPLETE',
@@ -209,8 +208,8 @@ export function createDriveDashboard(rootEl, adapter) {
     const cards = [
       { lbl: 'Total Used / Free', val: fmtBytes(totalUsed), sub: `${fmtBytes(totalFree)} free across ${drives.length} drive(s)` },
       { lbl: 'Safe Caches & Temp', val: fmtBytes(s.safe_reclaimable_bytes), sub: 'Google DriveFS, GPU caches, Temp, Recycle Bin' },
-      { lbl: 'Cross-Drive Dups', val: fmtBytes(s.cross_drive_user_dup_bytes), sub: 'Exact BLAKE3 matches on C: & D:' },
-      { lbl: 'Same-Drive Dups', val: fmtBytes(s.same_drive_user_dup_bytes), sub: 'Exact BLAKE3 matches on same drive' },
+      { lbl: 'Cross-Drive Dups', val: fmtBytes(s.cross_drive_user_dup_bytes), sub: 'Identical files found across drives' },
+      { lbl: 'Same-Drive Dups', val: fmtBytes(s.same_drive_user_dup_bytes), sub: 'Identical files on the same drive' },
       { lbl: 'Approved Queue', val: fmtBytes(approvedBytes), sub: `${approved.length} approved / ${props.length} total proposals` },
     ];
     return `<div class="kpis">${cards.map((c) => `
@@ -808,7 +807,7 @@ export function createDriveDashboard(rootEl, adapter) {
           paths: [pair.dir_b],
           keep_path: pair.dir_a,
           estimated_bytes: pair.shared_bytes,
-          rationale: `Shares ${pair.shared_files} exact BLAKE3 files with ${pair.dir_a}.`,
+          rationale: `Shares ${pair.shared_files} identical files with ${pair.dir_a}.`,
           source: 'user',
         });
         state.tab = 'proposals';

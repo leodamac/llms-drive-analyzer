@@ -72,17 +72,6 @@ jobs:
         if: steps.version.outputs.should_release == 'true'
         run: cargo build --release
 
-      - name: Package release archive and checksums
-        if: steps.version.outputs.should_release == 'true'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/drive-analyzer.exe dist/drive-analyzer.exe
-          Copy-Item README.md dist/README.md
-          Compress-Archive -Path dist/drive-analyzer.exe, dist/README.md -DestinationPath dist/drive-analyzer-windows-x64.zip -Force
-          $hash = (Get-FileHash dist/drive-analyzer-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  drive-analyzer-windows-x64.zip" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
-
       - name: Publish GitHub Release
         if: steps.version.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v3
@@ -92,5 +81,4 @@ jobs:
           name: ${{ steps.version.outputs.tag }}
           generate_release_notes: true
           files: |
-            dist/drive-analyzer-windows-x64.zip
-            dist/SHA256SUMS.txt
+            target/release/drive-analyzer.exe

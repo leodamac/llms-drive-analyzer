@@ -6,7 +6,7 @@ import {
 import { createDriveDashboard } from './shared.js';
 
 const root = document.getElementById('app');
-const app = new App({ name: 'Drive Analyzer', version: '0.1.2' }, {});
+const app = new App({ name: 'Drive Analyzer', version: '0.1.3' }, {});
 
 let dashboard = null;
 
@@ -67,7 +67,7 @@ const adapter = {
         hash_total: 0,
         hash_bytes_done: 0,
         hash_bytes_total: 0,
-        message: 'Scanning drives & running 3-stage BLAKE3 deduplication via MCP...',
+        message: 'Scanning drives & checking for exact duplicates via MCP...',
       });
     }, 500);
     try {
