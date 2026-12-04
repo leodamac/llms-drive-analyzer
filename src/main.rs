@@ -1,10 +1,12 @@
-//! CLI & GUI entrypoint for drive-analyzer (Rust).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! CLI & GUI entrypoint for drive-analyzer.
 
 mod analyzer;
 mod cleaner;
 mod duplicates;
 mod gui;
 mod llm;
+mod logger;
 mod mcp;
 mod model;
 mod platform;
@@ -92,9 +94,40 @@ enum Commands {
     CheckUpdate,
 }
 
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "mcp") {
+        return;
+    }
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    attach_parent_console_if_cli();
+
     let cli = Cli::parse();
-    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    logger::init(&data_dir);
+
+    if let Err(err) = run_cli(cli, data_dir) {
+        logger::error(&format!("Application error: {:#}", err));
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run_cli(cli: Cli, data_dir: PathBuf) -> Result<()> {
 
     match cli.command.unwrap_or(Commands::Gui) {
         Commands::Scan {
