@@ -17,6 +17,7 @@ use crate::proposals::{
 };
 use crate::scanner::scan_roots_with_progress;
 use crate::server::search_index_and_snapshot;
+use crate::updater::{self, ReleaseInfo, UpdateCheckOutcome, UpdateInstallState};
 use anyhow::Result;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use parking_lot::Mutex;
@@ -61,6 +62,14 @@ struct ConfirmCleanupModal {
     proposals: Vec<CleanupProposal>,
     permanent: bool,
     confirmed: bool,
+}
+
+#[derive(Default)]
+struct UpdateCheckJobState {
+    running: bool,
+    finished: bool,
+    manual: bool,
+    result: Option<std::result::Result<UpdateCheckOutcome, String>>,
 }
 
 type ScanReadyResult = Arc<Mutex<Option<(ScanSnapshot, FolderIndex, Vec<CleanupProposal>)>>>;
@@ -137,15 +146,22 @@ struct DriveAnalyzerApp {
     llm_api_key: String,
     llm_goal: String,
     llm_job: Arc<Mutex<LlmJobState>>,
+
+    // Auto-updater state
+    update_check_job: Arc<Mutex<UpdateCheckJobState>>,
+    available_update: Option<ReleaseInfo>,
+    update_modal_open: bool,
+    update_install_state: Arc<Mutex<UpdateInstallState>>,
 }
 
 impl DriveAnalyzerApp {
     fn new(data_dir: PathBuf) -> Self {
+        updater::cleanup_stale_backup_exe();
         let snapshot = load_snapshot(&data_dir);
         let folder_index = load_folder_index(&data_dir);
         let proposals = load_proposals(&data_dir);
 
-        Self {
+        let mut app = Self {
             data_dir,
             snapshot,
             folder_index,
@@ -180,7 +196,13 @@ impl DriveAnalyzerApp {
                 error_msg: None,
                 finished: false,
             })),
-        }
+            update_check_job: Arc::new(Mutex::new(UpdateCheckJobState::default())),
+            available_update: None,
+            update_modal_open: false,
+            update_install_state: Arc::new(Mutex::new(UpdateInstallState::default())),
+        };
+        app.start_update_check(false);
+        app
     }
 
     fn reload_from_disk(&mut self) {
@@ -353,6 +375,80 @@ impl DriveAnalyzerApp {
                 self.banner = Some((format!("LLM error: {}", e), true));
             }
         }
+
+        let update_done = {
+            let mut st = self.update_check_job.lock();
+            if st.running {
+                ctx.request_repaint_after(Duration::from_millis(150));
+                None
+            } else if st.finished {
+                st.finished = false;
+                Some((st.manual, st.result.take()))
+            } else {
+                None
+            }
+        };
+        if let Some((manual, Some(res))) = update_done {
+            match res {
+                Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                    self.available_update = Some(info.clone());
+                    let prefs = updater::load_update_prefs(&self.data_dir);
+                    if manual || prefs.skipped_version.as_deref() != Some(info.version.as_str()) {
+                        self.update_modal_open = true;
+                    }
+                }
+                Ok(UpdateCheckOutcome::UpToDate { latest_version }) => {
+                    self.available_update = None;
+                    if manual {
+                        self.banner = Some((
+                            format!(
+                                "You're up to date (v{}, latest on GitHub: v{}).",
+                                updater::CURRENT_VERSION,
+                                latest_version
+                            ),
+                            false,
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if manual {
+                        self.banner = Some((format!("Update check failed: {}", err), true));
+                    }
+                }
+            }
+        }
+
+        let (install_running, ready_to_exit) = {
+            let st = self.update_install_state.lock();
+            (st.running, st.ready_to_exit)
+        };
+        if install_running {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if ready_to_exit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        {
+            let mut st = self.update_check_job.lock();
+            if st.running {
+                return;
+            }
+            st.running = true;
+            st.finished = false;
+            st.manual = manual;
+            st.result = None;
+        }
+        let job = Arc::clone(&self.update_check_job);
+        std::thread::spawn(move || {
+            let res = updater::check_for_update().map_err(|e| e.to_string());
+            let mut st = job.lock();
+            st.running = false;
+            st.finished = true;
+            st.result = Some(res);
+        });
     }
 }
 
@@ -368,6 +464,23 @@ impl eframe::App for DriveAnalyzerApp {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(RichText::new("Drive Analyzer").strong().color(Color32::WHITE));
                 pill(ui, "Rust + BLAKE3", Color32::from_rgb(251, 146, 60));
+                pill(ui, &format!("v{}", updater::CURRENT_VERSION), MUTED);
+                if let Some(rel) = self.available_update.clone() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("Update v{}", rel.version))
+                                    .strong()
+                                    .color(Color32::from_rgb(8, 18, 38)),
+                            )
+                            .fill(GREEN),
+                        )
+                        .on_hover_text("A newer release is available on GitHub")
+                        .clicked()
+                    {
+                        self.update_modal_open = true;
+                    }
+                }
                 if let Some(s) = &self.snapshot {
                     ui.label(
                         RichText::new(format!(
@@ -385,6 +498,18 @@ impl eframe::App for DriveAnalyzerApp {
                         .clicked()
                     {
                         self.llm_open = !self.llm_open;
+                    }
+
+                    if self.available_update.is_none() {
+                        let checking = self.update_check_job.lock().running;
+                        let chk_btn = egui::Button::new(if checking { "Checking..." } else { "Check Updates" });
+                        if ui
+                            .add_enabled(!checking, chk_btn)
+                            .on_hover_text("Check GitHub Releases for a newer version")
+                            .clicked()
+                        {
+                            self.start_update_check(true);
+                        }
                     }
 
                     let scan_btn = egui::Button::new("Re-Scan C:\\ & D:\\");
@@ -500,6 +625,7 @@ impl eframe::App for DriveAnalyzerApp {
         self.render_confirm_modal(ctx);
         self.render_script_modal(ctx);
         self.render_llm_modal(ctx);
+        self.render_update_modal(ctx);
     }
 }
 
@@ -1473,6 +1599,152 @@ impl DriveAnalyzerApp {
             });
 
         self.llm_open = open;
+    }
+
+    fn render_update_modal(&mut self, ctx: &egui::Context) {
+        if !self.update_modal_open {
+            return;
+        }
+        let Some(release) = self.available_update.clone() else {
+            self.update_modal_open = false;
+            return;
+        };
+
+        let install_st = self.update_install_state.lock().clone();
+        let mut open = self.update_modal_open;
+        let mut close_modal = false;
+        let mut skip_version = false;
+        let mut start_install = false;
+
+        egui::Window::new("Update Available")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&release.name).size(16.0).strong().color(Color32::WHITE));
+                    pill(ui, &release.tag_name, GREEN);
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Current: v{}  →  New: v{}",
+                        updater::CURRENT_VERSION,
+                        release.version
+                    ))
+                    .strong()
+                    .color(ACCENT),
+                );
+                let published = if release.published_at.is_empty() {
+                    "Unknown date".to_string()
+                } else {
+                    release
+                        .published_at
+                        .split('T')
+                        .next()
+                        .unwrap_or(&release.published_at)
+                        .to_string()
+                };
+                let size_str = if release.zip_size > 0 {
+                    fmt_bytes(release.zip_size)
+                } else {
+                    "Unknown size".to_string()
+                };
+                ui.label(
+                    RichText::new(format!("Published: {}  •  Package: {}", published, size_str))
+                        .small()
+                        .color(MUTED),
+                );
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("Release Notes").strong());
+                card_frame(BORDER).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                        let notes = if release.body.trim().is_empty() {
+                            "See release notes on GitHub."
+                        } else {
+                            release.body.trim()
+                        };
+                        ui.label(notes);
+                    });
+                });
+                ui.add_space(8.0);
+
+                if install_st.running {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!("[{}] {}", install_st.stage, install_st.message))
+                                .color(ACCENT)
+                                .strong(),
+                        );
+                    });
+                    ui.add_space(6.0);
+                } else if let Some(err) = &install_st.error {
+                    card_frame(ROSE).show(ui, |ui| {
+                        ui.label(RichText::new(err).color(ROSE));
+                    });
+                    ui.add_space(6.0);
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    let can_install = !install_st.running && release.zip_download_url.is_some();
+                    let install_btn = egui::Button::new(
+                        RichText::new("Update Now & Restart")
+                            .strong()
+                            .color(Color32::from_rgb(8, 18, 38)),
+                    )
+                    .fill(GREEN);
+                    if ui.add_enabled(can_install, install_btn).clicked() {
+                        start_install = true;
+                    }
+
+                    if ui
+                        .add_enabled(!install_st.running, egui::Button::new("Open GitHub Release"))
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(&release.html_url));
+                    }
+
+                    if ui
+                        .add_enabled(!install_st.running, egui::Button::new("Remind Me Later"))
+                        .clicked()
+                    {
+                        close_modal = true;
+                    }
+
+                    if ui
+                        .add_enabled(!install_st.running, egui::Button::new("Skip This Version"))
+                        .clicked()
+                    {
+                        skip_version = true;
+                    }
+                });
+            });
+
+        if start_install {
+            {
+                let mut st = self.update_install_state.lock();
+                st.error = None;
+            }
+            updater::install_update_bg(release, Arc::clone(&self.update_install_state));
+        } else if skip_version {
+            match updater::save_skipped_version(&self.data_dir, &release.version) {
+                Ok(()) => {
+                    self.banner = Some((
+                        format!("Skipped update v{} (you can still update from the top bar).", release.version),
+                        false,
+                    ));
+                }
+                Err(e) => {
+                    self.banner = Some((format!("Could not save skipped version: {}", e), true));
+                }
+            }
+            self.update_modal_open = false;
+        } else if close_modal || (!open && !install_st.running) {
+            self.update_modal_open = false;
+        }
     }
 }
 
