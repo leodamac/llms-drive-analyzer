@@ -34,9 +34,4 @@ By default, `drive-analyzer` uses `./data` if present, `<exe_dir>/data` if prese
 
 ## CI/CD & Releases
 
-- **Tag-only Build & Release (`.github/workflows/release.yml`)**: Runs **only** when a version tag matching `v*` is pushed (`windows-latest`) — rebuilds `web/` assets, enforces `cargo clippy --all-targets -- -D warnings`, runs `cargo test --verbose`, builds `--release`, and publishes a GitHub Release with `drive-analyzer-windows-x64.zip` and `SHA256SUMS.txt`.
-
-```powershell
-git tag v0.1.0
-git push origin v0.1.0
-```
+- **Merge-to-`main` Build & Release (`.github/workflows/release.yml`)**: Runs **only** on merges/pushes to `main` (`windows-latest`). Reads the version from `Cargo.toml` and, if tag `v<version>` does not yet exist on `origin`, rebuilds `web/` assets, enforces `cargo clippy --all-targets -- -D warnings`, runs `cargo test --verbose`, builds `--release`, and publishes a GitHub Release with `drive-analyzer-windows-x64.zip` and `SHA256SUMS.txt`.
