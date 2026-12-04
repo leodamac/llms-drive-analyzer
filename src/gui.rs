@@ -1024,7 +1024,7 @@ impl DriveAnalyzerApp {
                         // Row 4: Quiet Action Footer
                         ui.horizontal_wrapped(|ui| {
                             let is_queued = p.status == "approved";
-                            let q_label = if is_queued { "Queued ✓" } else { "Queue" };
+                            let q_label = if is_queued { "Queued" } else { "Queue" };
                             let next_q = if is_queued { "pending" } else { "approved" };
                             let q_btn = egui::Button::new(RichText::new(q_label).color(GREEN))
                                 .fill(Color32::from_rgba_unmultiplied(52, 211, 153, 28))
@@ -1303,7 +1303,8 @@ impl DriveAnalyzerApp {
                 for r in &idx.roots {
                     if let Some(node) = idx.nodes.get(&r.to_ascii_lowercase()) {
                         ui.horizontal(|ui| {
-                            if ui.link(RichText::new(format!("📁 {}", node.path)).size(14.0)).clicked() {
+                            draw_folder_icon(ui);
+                            if ui.link(RichText::new(&node.path).size(14.0)).clicked() {
                                 self.browse_path = node.path.clone();
                             }
                             ui.label(format!("{} · {} files", fmt_bytes(node.bytes), node.files));
@@ -1345,10 +1346,8 @@ impl DriveAnalyzerApp {
             let max_sub = entry.subdirs.first().map(|s| s.bytes).unwrap_or(1).max(1);
             for sub in &entry.subdirs {
                 ui.horizontal(|ui| {
-                    if ui
-                        .link(RichText::new(format!("📁 {}", sub.name)).monospace())
-                        .clicked()
-                    {
+                    draw_folder_icon(ui);
+                    if ui.link(RichText::new(&sub.name).monospace()).clicked() {
                         self.browse_path = sub.path.clone();
                     }
                     let f = sub.bytes as f32 / max_sub as f32;
@@ -1828,31 +1827,47 @@ impl DriveAnalyzerApp {
         };
 
         let install_st = self.update_install_state.lock().clone();
-        let mut open = self.update_modal_open;
         let mut close_modal = false;
         let mut skip_version = false;
         let mut start_install = false;
 
-        egui::Window::new("Update Available")
-            .collapsible(false)
-            .resizable(true)
-            .default_width(540.0)
-            .open(&mut open)
+        if !install_st.running && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close_modal = true;
+        }
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("update_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&release.name).size(16.0).strong().color(Color32::WHITE));
-                    pill(ui, &release.tag_name, GREEN);
-                });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Current: v{}  →  New: v{}",
-                        updater::CURRENT_VERSION,
-                        release.version
-                    ))
-                    .strong()
-                    .color(ACCENT),
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(6, 9, 14, 175),
                 );
+                if resp.clicked() && !install_st.running {
+                    close_modal = true;
+                }
+            });
+
+        let modal_frame = egui::Frame::window(&ctx.style())
+            .fill(Color32::from_rgb(17, 22, 31))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 59, 80)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(22, 20));
+
+        egui::Window::new("Update Available")
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(520.0)
+            .min_width(520.0)
+            .max_width(520.0)
+            .frame(modal_frame)
+            .show(ctx, |ui| {
                 let published = if release.published_at.is_empty() {
                     "Unknown date".to_string()
                 } else {
@@ -1868,75 +1883,162 @@ impl DriveAnalyzerApp {
                 } else {
                     "Unknown size".to_string()
                 };
-                ui.label(
-                    RichText::new(format!("Published: {}  •  Binary: {}", published, size_str))
-                        .small()
-                        .color(MUTED),
-                );
-                ui.add_space(8.0);
 
-                ui.label(RichText::new("Release Notes").strong());
-                card_frame(BORDER).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                        let notes = if release.body.trim().is_empty() {
-                            "See release notes on GitHub."
-                        } else {
-                            release.body.trim()
-                        };
-                        ui.label(notes);
-                    });
-                });
-                ui.add_space(8.0);
-
-                if install_st.running {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.brand_icon {
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(32.0, 32.0)));
+                        ui.add_space(10.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Update Available")
+                                    .size(16.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            pill(ui, &release.tag_name, GREEN);
+                        });
+                        ui.add_space(2.0);
                         ui.label(
-                            RichText::new(format!("[{}] {}", install_st.stage, install_st.message))
-                                .color(ACCENT)
-                                .strong(),
+                            RichText::new(format!(
+                                "Installed v{}  ·  Published {}  ·  {}",
+                                updater::CURRENT_VERSION,
+                                published,
+                                size_str
+                            ))
+                            .small()
+                            .color(MUTED),
                         );
                     });
-                    ui.add_space(6.0);
-                } else if let Some(err) = &install_st.error {
-                    card_frame(ROSE).show(ui, |ui| {
-                        ui.label(RichText::new(err).color(ROSE));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        if ui
+                            .add_enabled(
+                                !install_st.running,
+                                egui::Button::new(RichText::new("×").size(15.0).color(MUTED))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                            )
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
                     });
-                    ui.add_space(6.0);
+                });
+
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new("Release Notes")
+                        .size(13.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(6.0);
+                render_release_notes(ui, &release.body, &release.html_url);
+
+                if install_st.running {
+                    ui.add_space(12.0);
+                    egui::Frame::default()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            ACCENT.r(),
+                            ACCENT.g(),
+                            ACCENT.b(),
+                            20,
+                        ))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                ACCENT.r(),
+                                ACCENT.g(),
+                                ACCENT.b(),
+                                90,
+                            ),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(&install_st.message)
+                                        .strong()
+                                        .color(ACCENT),
+                                );
+                            });
+                        });
+                } else if let Some(err) = &install_st.error {
+                    ui.add_space(12.0);
+                    egui::Frame::default()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            ROSE.r(),
+                            ROSE.g(),
+                            ROSE.b(),
+                            20,
+                        ))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                ROSE.r(),
+                                ROSE.g(),
+                                ROSE.b(),
+                                110,
+                            ),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(err).color(ROSE)).wrap());
+                        });
                 }
 
-                ui.horizontal_wrapped(|ui| {
-                    let can_install = !install_st.running && release.exe_download_url.is_some();
-                    let install_btn = egui::Button::new(
-                        RichText::new("Update Now & Restart")
-                            .strong()
-                            .color(Color32::from_rgb(8, 18, 38)),
-                    )
-                    .fill(GREEN);
-                    if ui.add_enabled(can_install, install_btn).clicked() {
-                        start_install = true;
-                    }
-
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!install_st.running, egui::Button::new("Open GitHub Release"))
+                        .add_enabled(
+                            !install_st.running,
+                            egui::Button::new(
+                                RichText::new(format!("Skip v{}", release.version)).color(MUTED),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        skip_version = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !install_st.running,
+                            egui::Button::new(RichText::new("GitHub").color(MUTED))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        )
+                        .on_hover_text("Open release page on GitHub")
                         .clicked()
                     {
                         ctx.open_url(egui::OpenUrl::new_tab(&release.html_url));
                     }
 
-                    if ui
-                        .add_enabled(!install_st.running, egui::Button::new("Remind Me Later"))
-                        .clicked()
-                    {
-                        close_modal = true;
-                    }
-
-                    if ui
-                        .add_enabled(!install_st.running, egui::Button::new("Skip This Version"))
-                        .clicked()
-                    {
-                        skip_version = true;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_install = !install_st.running && release.exe_download_url.is_some();
+                        let install_btn = egui::Button::new(
+                            RichText::new("Update & Restart")
+                                .strong()
+                                .color(Color32::from_rgb(8, 18, 38)),
+                        )
+                        .fill(GREEN);
+                        if ui.add_enabled(can_install, install_btn).clicked() {
+                            start_install = true;
+                        }
+                        if ui
+                            .add_enabled(!install_st.running, egui::Button::new("Later"))
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                    });
                 });
             });
 
@@ -1960,7 +2062,7 @@ impl DriveAnalyzerApp {
                 }
             }
             self.update_modal_open = false;
-        } else if close_modal || (!open && !install_st.running) {
+        } else if close_modal {
             self.update_modal_open = false;
         }
     }
@@ -2085,6 +2187,94 @@ fn window_control_button(
         }
     }
     resp
+}
+
+fn clean_release_bullet(raw: &str) -> String {
+    if let Some(by_idx) = raw.find(" by @") {
+        let tail = &raw[by_idx..];
+        if let Some(pull_pos) = tail.rfind("/pull/") {
+            let pr_num: String = tail[pull_pos + 6..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !pr_num.is_empty() {
+                return format!("{} (#{})", raw[..by_idx].trim_end(), pr_num);
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn render_release_notes(ui: &mut egui::Ui, body: &str, html_url: &str) {
+    egui::Frame::default()
+        .fill(Color32::from_rgb(12, 16, 24))
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .max_height(210.0)
+                .show(ui, |ui| {
+                    let trimmed = body.trim();
+                    if trimmed.is_empty() {
+                        ui.label(RichText::new("See release notes on GitHub.").color(MUTED));
+                        return;
+                    }
+                    for line in trimmed.lines() {
+                        let t = line.trim();
+                        if t.is_empty() {
+                            ui.add_space(4.0);
+                            continue;
+                        }
+                        if let Some(heading) = t.strip_prefix("### ").or_else(|| t.strip_prefix("## ")) {
+                            ui.label(RichText::new(heading).strong().color(Color32::WHITE));
+                            ui.add_space(4.0);
+                        } else if let Some(bullet) = t.strip_prefix("* ").or_else(|| t.strip_prefix("- ")) {
+                            let clean = clean_release_bullet(bullet);
+                            ui.horizontal_top(|ui| {
+                                ui.label(RichText::new("•").color(ACCENT));
+                                ui.add(egui::Label::new(RichText::new(clean).color(Color32::from_rgb(226, 232, 240))).wrap());
+                            });
+                            ui.add_space(3.0);
+                        } else if let Some(rest) = t.strip_prefix("**Full Changelog**:") {
+                            ui.add_space(4.0);
+                            let url = rest.trim();
+                            let target = if url.starts_with("https://") {
+                                url
+                            } else {
+                                html_url
+                            };
+                            ui.hyperlink_to(
+                                RichText::new("View full changelog on GitHub")
+                                    .small()
+                                    .color(ACCENT),
+                                target,
+                            );
+                        } else {
+                            ui.add(egui::Label::new(RichText::new(t).color(MUTED)).wrap());
+                        }
+                    }
+                });
+        });
+}
+
+fn draw_folder_icon(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 12.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let tab = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + 1.0),
+            egui::pos2(rect.left() + 6.0, rect.top() + 4.0),
+        );
+        let body = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + 3.0),
+            egui::pos2(rect.right(), rect.bottom() - 1.0),
+        );
+        p.rect_filled(tab, CornerRadius::same(1), AMBER);
+        p.rect_filled(body, CornerRadius::same(2), AMBER);
+    }
 }
 
 fn display_proposal_title(title: &str, estimated_bytes: u64) -> String {
@@ -2235,5 +2425,29 @@ mod tests {
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn gui_strings_use_only_verified_font_glyphs() {
+        const ALLOWED: &[char] = &['·', '×', '—', '•', '…'];
+        let src = include_str!("gui.rs");
+        for (idx, line) in src.lines().enumerate() {
+            if line.trim_start().starts_with("#[cfg(test)]") {
+                break;
+            }
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for ch in line.chars().filter(|c| !c.is_ascii()) {
+                assert!(
+                    ALLOWED.contains(&ch),
+                    "Unverified non-ASCII glyph '{}' (U+{:04X}) in src/gui.rs:{}: {}",
+                    ch,
+                    ch as u32,
+                    idx + 1,
+                    line.trim()
+                );
+            }
+        }
     }
 }

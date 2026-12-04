@@ -24,7 +24,7 @@ const UPDATE_PREFS_FILE: &str = "update_prefs.json";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseInfo {
@@ -446,7 +446,31 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
 
     set_install_progress(state, "launching", "Launching installer helper...");
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
-    let args_json = serde_json::to_string(&cli_args)?;
+    let log_file = std::env::temp_dir().join("drive-analyzer-update-helper.log");
+    spawn_apply_update_helper(pid, &new_exe, &cur_exe, &staging_dir, &cli_args, &log_file)?;
+
+    let mut st = state.lock();
+    st.running = false;
+    st.stage = "ready_to_restart".to_string();
+    st.message = "Restarting Drive Analyzer...".to_string();
+    st.ready_to_exit = true;
+    Ok(())
+}
+
+/// Write `args.json` + `apply_update.ps1` inside `staging_dir` and launch a hidden,
+/// independent PowerShell helper that waits for `old_pid`, replaces `target_exe`
+/// with `source_exe`, and relaunches `target_exe`.
+fn spawn_apply_update_helper(
+    old_pid: u32,
+    source_exe: &Path,
+    target_exe: &Path,
+    staging_dir: &Path,
+    cli_args: &[String],
+    log_file: &Path,
+) -> Result<()> {
+    let args_file = staging_dir.join("args.json");
+    let args_json = serde_json::to_string(cli_args)?;
+    fs::write(&args_file, args_json).context("Failed to write update args file")?;
 
     let script_path = staging_dir.join("apply_update.ps1");
     let ps_script = r#"param(
@@ -454,18 +478,33 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
     [string]$SourceExe,
     [string]$TargetExe,
     [string]$StagingDir,
-    [string]$ArgsJson
+    [string]$ArgsFile,
+    [string]$LogFile
 )
 
 $ErrorActionPreference = "Stop"
 
-try {
-    Wait-Process -Id $OldPid -Timeout 30 -ErrorAction SilentlyContinue
-} catch {}
+function Log([string]$msg) {
+    if ($LogFile) {
+        try {
+            $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+            Add-Content -LiteralPath $LogFile -Value "[$ts] $msg" -Encoding UTF8
+        } catch {}
+    }
+}
+
+Log "Helper started (OldPid=$OldPid, TargetExe=$TargetExe)"
+
+for ($w = 0; $w -lt 150; $w++) {
+    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) {
+        break
+    }
+    Start-Sleep -Milliseconds 200
+}
 
 $bak = "$TargetExe.bak"
 $replaced = $false
-for ($i = 0; $i -lt 20; $i++) {
+for ($i = 0; $i -lt 40; $i++) {
     try {
         if (Test-Path -LiteralPath $bak) {
             Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
@@ -477,6 +516,7 @@ for ($i = 0; $i -lt 20; $i++) {
         $replaced = $true
         break
     } catch {
+        Log "Replace attempt $($i + 1) failed: $($_.Exception.Message)"
         if ((-not (Test-Path -LiteralPath $TargetExe)) -and (Test-Path -LiteralPath $bak)) {
             try { Move-Item -LiteralPath $bak -Destination $TargetExe -Force } catch {}
         }
@@ -485,32 +525,55 @@ for ($i = 0; $i -lt 20; $i++) {
 }
 
 if (-not $replaced) {
+    Log "Giving up after 40 replace attempts."
     exit 1
 }
+Log "Replaced binary successfully."
 
 $cliArgs = @()
-if ($ArgsJson -and $ArgsJson.Trim() -ne "[]") {
+if ($ArgsFile -and (Test-Path -LiteralPath $ArgsFile)) {
     try {
-        $parsed = ConvertFrom-Json -InputObject $ArgsJson
-        if ($parsed -is [System.Array]) {
-            $cliArgs = [string[]]$parsed
-        } elseif ($null -ne $parsed) {
-            $cliArgs = @([string]$parsed)
+        $rawArgs = Get-Content -LiteralPath $ArgsFile -Raw
+        if ($rawArgs -and $rawArgs.Trim() -ne "[]") {
+            $parsed = ConvertFrom-Json -InputObject $rawArgs
+            if ($parsed -is [System.Array]) {
+                $cliArgs = [string[]]$parsed
+            } elseif ($null -ne $parsed) {
+                $cliArgs = @([string]$parsed)
+            }
         }
-    } catch {}
+    } catch {
+        Log "Failed parsing ArgsFile: $($_.Exception.Message)"
+    }
 }
 
-if ($cliArgs.Count -gt 0) {
-    Start-Process -FilePath $TargetExe -ArgumentList $cliArgs
-} else {
-    Start-Process -FilePath $TargetExe
+$targetDir = Split-Path -Parent $TargetExe
+try {
+    if ($cliArgs.Count -gt 0) {
+        Start-Process -FilePath $TargetExe -WorkingDirectory $targetDir -ArgumentList $cliArgs
+    } else {
+        Start-Process -FilePath $TargetExe -WorkingDirectory $targetDir
+    }
+    Log "Relaunched $TargetExe cleanly."
+} catch {
+    Log "Start-Process failed: $($_.Exception.Message)"
+    exit 1
 }
 
 Start-Sleep -Milliseconds 400
 Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
+Log "Cleanup complete."
 "#;
     fs::write(&script_path, ps_script).context("Failed to write update helper script")?;
+
+    let (stdout_cfg, stderr_cfg) = match fs::OpenOptions::new().create(true).append(true).open(log_file) {
+        Ok(out_f) => match out_f.try_clone() {
+            Ok(err_f) => (Stdio::from(out_f), Stdio::from(err_f)),
+            Err(_) => (Stdio::from(out_f), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
 
     let mut spawn_cmd = Command::new("powershell.exe");
     spawn_cmd
@@ -525,31 +588,27 @@ Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContin
         ])
         .arg(&script_path)
         .arg("-OldPid")
-        .arg(pid.to_string())
+        .arg(old_pid.to_string())
         .arg("-SourceExe")
-        .arg(&new_exe)
+        .arg(source_exe)
         .arg("-TargetExe")
-        .arg(&cur_exe)
+        .arg(target_exe)
         .arg("-StagingDir")
-        .arg(&staging_dir)
-        .arg("-ArgsJson")
-        .arg(&args_json)
+        .arg(staging_dir)
+        .arg("-ArgsFile")
+        .arg(&args_file)
+        .arg("-LogFile")
+        .arg(log_file)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
     #[cfg(windows)]
     {
-        spawn_cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        spawn_cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     spawn_cmd
         .spawn()
         .context("Failed to start detached update helper")?;
-
-    let mut st = state.lock();
-    st.running = false;
-    st.stage = "ready_to_restart".to_string();
-    st.message = "Restarting Drive Analyzer...".to_string();
-    st.ready_to_exit = true;
     Ok(())
 }
 
@@ -651,5 +710,67 @@ mod tests {
         save_skipped_version(dir.path(), "v0.2.0").unwrap();
         let loaded = load_update_prefs(dir.path());
         assert_eq!(loaded.skipped_version.as_deref(), Some("0.2.0"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_helper_replaces_target_and_relaunches() {
+        let dir = TempDir::new().unwrap();
+        let staging_dir = dir.path().join("staging");
+        fs::create_dir_all(&staging_dir).unwrap();
+
+        let marker = dir.path().join("marker.txt");
+        let target_cmd = dir.path().join("target.cmd");
+        let source_cmd = staging_dir.join("source.cmd");
+        let log_file = dir.path().join("helper.log");
+
+        fs::write(&target_cmd, "@echo off\r\necho OLD\r\n").unwrap();
+        fs::write(
+            &source_cmd,
+            format!("@echo off\r\necho RELAUNCHED > \"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+
+        let mut child = Command::new("cmd.exe").args(["/c", "exit", "0"]).spawn().unwrap();
+        let child_pid = child.id();
+        let _ = child.wait();
+
+        spawn_apply_update_helper(
+            child_pid,
+            &source_cmd,
+            &target_cmd,
+            &staging_dir,
+            &[],
+            &log_file,
+        )
+        .expect("helper should spawn");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if marker.exists() && !staging_dir.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        let helper_log = fs::read_to_string(&log_file).unwrap_or_default();
+        let target_contents = fs::read_to_string(&target_cmd).unwrap_or_default();
+        let marker_contents = fs::read_to_string(&marker).unwrap_or_default();
+
+        assert!(
+            target_contents.contains("RELAUNCHED"),
+            "target was not replaced.\nLog:\n{}",
+            helper_log
+        );
+        assert!(
+            marker_contents.contains("RELAUNCHED"),
+            "target was not relaunched.\nLog:\n{}",
+            helper_log
+        );
+        assert!(
+            !staging_dir.exists(),
+            "staging dir should be cleaned up.\nLog:\n{}",
+            helper_log
+        );
     }
 }
