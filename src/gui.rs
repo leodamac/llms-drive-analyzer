@@ -1024,7 +1024,7 @@ impl DriveAnalyzerApp {
                         // Row 4: Quiet Action Footer
                         ui.horizontal_wrapped(|ui| {
                             let is_queued = p.status == "approved";
-                            let q_label = if is_queued { "Queued ✓" } else { "Queue" };
+                            let q_label = if is_queued { "Queued" } else { "Queue" };
                             let next_q = if is_queued { "pending" } else { "approved" };
                             let q_btn = egui::Button::new(RichText::new(q_label).color(GREEN))
                                 .fill(Color32::from_rgba_unmultiplied(52, 211, 153, 28))
@@ -1303,7 +1303,8 @@ impl DriveAnalyzerApp {
                 for r in &idx.roots {
                     if let Some(node) = idx.nodes.get(&r.to_ascii_lowercase()) {
                         ui.horizontal(|ui| {
-                            if ui.link(RichText::new(format!("📁 {}", node.path)).size(14.0)).clicked() {
+                            draw_folder_icon(ui);
+                            if ui.link(RichText::new(&node.path).size(14.0)).clicked() {
                                 self.browse_path = node.path.clone();
                             }
                             ui.label(format!("{} · {} files", fmt_bytes(node.bytes), node.files));
@@ -1345,10 +1346,8 @@ impl DriveAnalyzerApp {
             let max_sub = entry.subdirs.first().map(|s| s.bytes).unwrap_or(1).max(1);
             for sub in &entry.subdirs {
                 ui.horizontal(|ui| {
-                    if ui
-                        .link(RichText::new(format!("📁 {}", sub.name)).monospace())
-                        .clicked()
-                    {
+                    draw_folder_icon(ui);
+                    if ui.link(RichText::new(&sub.name).monospace()).clicked() {
                         self.browse_path = sub.path.clone();
                     }
                     let f = sub.bytes as f32 / max_sub as f32;
@@ -1846,7 +1845,7 @@ impl DriveAnalyzerApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
-                        "Current: v{}  →  New: v{}",
+                        "Current: v{}  ->  New: v{}",
                         updater::CURRENT_VERSION,
                         release.version
                     ))
@@ -2087,6 +2086,23 @@ fn window_control_button(
     resp
 }
 
+fn draw_folder_icon(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 12.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let tab = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + 1.0),
+            egui::pos2(rect.left() + 6.0, rect.top() + 4.0),
+        );
+        let body = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + 3.0),
+            egui::pos2(rect.right(), rect.bottom() - 1.0),
+        );
+        p.rect_filled(tab, CornerRadius::same(1), AMBER);
+        p.rect_filled(body, CornerRadius::same(2), AMBER);
+    }
+}
+
 fn display_proposal_title(title: &str, estimated_bytes: u64) -> String {
     let size_str = fmt_bytes(estimated_bytes);
     let exact_suffix = format!(" ({})", size_str);
@@ -2235,5 +2251,29 @@ mod tests {
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn gui_strings_use_only_verified_font_glyphs() {
+        const ALLOWED: &[char] = &['·', '×', '—', '•', '…'];
+        let src = include_str!("gui.rs");
+        for (idx, line) in src.lines().enumerate() {
+            if line.trim_start().starts_with("#[cfg(test)]") {
+                break;
+            }
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for ch in line.chars().filter(|c| !c.is_ascii()) {
+                assert!(
+                    ALLOWED.contains(&ch),
+                    "Unverified non-ASCII glyph '{}' (U+{:04X}) in src/gui.rs:{}: {}",
+                    ch,
+                    ch as u32,
+                    idx + 1,
+                    line.trim()
+                );
+            }
+        }
     }
 }
