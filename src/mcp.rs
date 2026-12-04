@@ -98,7 +98,7 @@ pub fn handle_json_rpc_line(
             },
             "serverInfo": {
                 "name": "drive-analyzer",
-                "version": "0.1.0"
+                "version": env!("CARGO_PKG_VERSION")
             }
         })),
         "ping" => Ok(json!({})),

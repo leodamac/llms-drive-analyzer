@@ -11,6 +11,7 @@ mod platform;
 mod proposals;
 mod scanner;
 mod server;
+mod updater;
 
 use analyzer::{
     build_snapshot_and_index, fmt_bytes, load_snapshot, render_markdown_report,
@@ -87,6 +88,8 @@ enum Commands {
         #[arg(long)]
         ui_html: Option<PathBuf>,
     },
+    /// Check GitHub Releases for a newer version of drive-analyzer
+    CheckUpdate,
 }
 
 fn main() -> Result<()> {
@@ -158,6 +161,24 @@ fn main() -> Result<()> {
         Commands::Mcp { ui_html } => {
             mcp::run_mcp_stdio(data_dir, ui_html)?;
         }
+        Commands::CheckUpdate => match updater::check_for_update()? {
+            updater::UpdateCheckOutcome::UpdateAvailable(info) => {
+                println!(
+                    "Update available: v{} -> v{} ({})\nRelease URL: {}",
+                    updater::CURRENT_VERSION,
+                    info.version,
+                    info.name,
+                    info.html_url
+                );
+            }
+            updater::UpdateCheckOutcome::UpToDate { latest_version } => {
+                println!(
+                    "Up to date: current v{}, latest GitHub release v{}",
+                    updater::CURRENT_VERSION,
+                    latest_version
+                );
+            }
+        },
     }
     Ok(())
 }
