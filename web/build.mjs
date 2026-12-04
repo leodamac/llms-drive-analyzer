@@ -7,6 +7,7 @@ const assetsDir = path.resolve(webDir, '..', 'assets');
 fs.mkdirSync(assetsDir, { recursive: true });
 
 const css = fs.readFileSync(path.join(webDir, 'styles.css'), 'utf8');
+const iconBase64 = fs.readFileSync(path.join(assetsDir, 'icon.png')).toString('base64');
 
 async function buildSingleHtml(entryFile, outFile, title) {
   const result = await esbuild.build({
@@ -25,6 +26,7 @@ async function buildSingleHtml(entryFile, outFile, title) {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>${title}</title>
+<link rel="icon" type="image/png" href="data:image/png;base64,${iconBase64}" />
 <style>${css}</style>
 </head>
 <body>

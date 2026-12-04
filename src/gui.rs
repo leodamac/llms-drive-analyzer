@@ -65,12 +65,21 @@ struct ConfirmCleanupModal {
 
 type ScanReadyResult = Arc<Mutex<Option<(ScanSnapshot, FolderIndex, Vec<CleanupProposal>)>>>;
 
+fn load_app_icon() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()
+}
+
 pub fn run_native_gui(data_dir: PathBuf) -> Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Drive Analyzer (Rust + BLAKE3)")
+        .with_inner_size([1380.0, 860.0])
+        .with_min_inner_size([960.0, 620.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Drive Analyzer (Rust + BLAKE3)")
-            .with_inner_size([1380.0, 860.0])
-            .with_min_inner_size([960.0, 620.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -1590,4 +1599,17 @@ fn render_clean_progress_panel(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_app_icon;
+
+    #[test]
+    fn app_icon_decodes_as_256x256_rgba() {
+        let icon = load_app_icon().expect("embedded assets/icon.png should decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 }
