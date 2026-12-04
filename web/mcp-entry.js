@@ -6,7 +6,7 @@ import {
 import { createDriveDashboard } from './shared.js';
 
 const root = document.getElementById('app');
-const app = new App({ name: 'Drive Analyzer', version: '0.1.3' }, {});
+const app = new App({ name: 'Drive Analyzer', version: '0.1.4' }, {});
 
 let dashboard = null;
 

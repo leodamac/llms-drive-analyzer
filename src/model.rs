@@ -406,7 +406,7 @@ impl ScanProgress {
         self.hash_bytes_total.store(0, Ordering::Relaxed);
         let mut m = self.meta.lock();
         m.phase = "hashing_partial".to_string();
-        m.message = format!("Partial BLAKE3 hashing ({} candidates)...", total_files);
+        m.message = format!("Quick-checking {} duplicate candidates...", total_files);
     }
 
     pub fn inc_partial_hash(&self, files: u64) {
@@ -422,7 +422,7 @@ impl ScanProgress {
         self.hash_bytes_total.store(total_bytes, Ordering::Relaxed);
         let mut m = self.meta.lock();
         m.phase = "hashing_full".to_string();
-        m.message = format!("Full BLAKE3 hashing ({} survivors)...", total_files);
+        m.message = format!("Verifying {} exact duplicate candidates...", total_files);
     }
 
     pub fn inc_full_hash(&self, files: u64, bytes: u64) {
@@ -540,11 +540,11 @@ impl ScanProgress {
                 }
             }
             "hashing_partial" => format!(
-                "Partial BLAKE3 hashing — {} / {} candidate files",
+                "Quick-checking duplicate candidates — {} / {} files",
                 hash_done, hash_total
             ),
             "hashing_full" => format!(
-                "Full BLAKE3 hashing — {} / {} files ({:.2} / {:.2} GB)",
+                "Verifying exact duplicates — {} / {} files ({:.2} / {:.2} GB)",
                 hash_done,
                 hash_total,
                 gb(hash_bytes_done),
