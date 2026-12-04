@@ -31,10 +31,10 @@ const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
 const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 const ROSE: Color32 = Color32::from_rgb(251, 113, 133);
 const PURPLE: Color32 = Color32::from_rgb(167, 139, 250);
-const CARD_BG: Color32 = Color32::from_rgb(24, 29, 41);
-const CARD_BG_2: Color32 = Color32::from_rgb(31, 38, 54);
-const BORDER: Color32 = Color32::from_rgb(46, 56, 78);
-const MUTED: Color32 = Color32::from_rgb(152, 163, 184);
+const CARD_BG: Color32 = Color32::from_rgb(19, 24, 34);
+const CARD_BG_2: Color32 = Color32::from_rgb(23, 29, 41);
+const BORDER: Color32 = Color32::from_rgb(36, 44, 60);
+const MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -82,6 +82,8 @@ fn load_app_icon() -> Option<egui::IconData> {
 pub fn run_native_gui(data_dir: PathBuf) -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Drive Analyzer")
+        .with_decorations(false)
+        .with_resizable(true)
         .with_inner_size([1380.0, 860.0])
         .with_min_inner_size([960.0, 620.0]);
     if let Some(icon) = load_app_icon() {
@@ -108,7 +110,7 @@ pub fn run_native_gui(data_dir: PathBuf) -> Result<()> {
 
             let mut style = (*cc.egui_ctx.style()).clone();
             style.spacing.button_padding = egui::vec2(12.0, 6.0);
-            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
             cc.egui_ctx.set_style(style);
 
             Ok(Box::new(DriveAnalyzerApp::new(&cc.egui_ctx, data_dir)))
@@ -496,114 +498,173 @@ impl DriveAnalyzerApp {
 impl eframe::App for DriveAnalyzerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_tasks(ctx);
+        handle_frameless_window_chrome(ctx);
 
         let scan_st = self.scan_progress.snapshot();
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
-        // Top Bar
-        egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if let Some(tex) = &self.brand_icon {
-                    ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(24.0, 24.0)));
+        // Unified Custom Title Bar + Toolbar
+        let top_frame = egui::Frame::side_top_panel(&ctx.style())
+            .fill(Color32::from_rgb(13, 17, 23))
+            .inner_margin(egui::Margin::symmetric(16, 4));
+        egui::TopBottomPanel::top("topbar")
+            .frame(top_frame)
+            .exact_height(42.0)
+            .show(ctx, |ui| {
+                let title_bar_rect = ui.max_rect();
+                let title_bar_response = ui.interact(
+                    title_bar_rect,
+                    egui::Id::new("custom_title_bar_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if title_bar_response.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                 }
-                ui.heading(RichText::new("Drive Analyzer").strong().color(Color32::WHITE));
-                pill(ui, &format!("v{}", updater::CURRENT_VERSION), MUTED);
-                if let Some(rel) = self.available_update.clone() {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("Update v{}", rel.version))
-                                    .strong()
-                                    .color(Color32::from_rgb(8, 18, 38)),
-                            )
-                            .fill(GREEN),
-                        )
-                        .on_hover_text("A newer release is available on GitHub")
-                        .clicked()
-                    {
-                        self.update_modal_open = true;
+                if title_bar_response.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+
+                ui.horizontal_centered(|ui| {
+                    if let Some(tex) = &self.brand_icon {
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(20.0, 20.0)));
                     }
-                }
-                if let Some(s) = &self.snapshot {
                     ui.label(
-                        RichText::new(format!(
-                            "Scanned {}",
-                            s.generated_at.replace('T', " ").trim_end_matches('Z')
-                        ))
-                        .color(MUTED)
-                        .small(),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let scan_btn = egui::Button::new(
-                        RichText::new("Scan Drives")
+                        RichText::new("Drive Analyzer")
+                            .size(14.5)
                             .strong()
-                            .color(Color32::from_rgb(8, 18, 38)),
-                    )
-                    .fill(ACCENT);
-                    if ui
-                        .add_enabled(!scan_st.running, scan_btn)
-                        .on_hover_text("Scan C:\\ and D:\\ read-only to analyze space and duplicates")
-                        .clicked()
-                    {
-                        self.start_scan(vec![r"C:\".to_string(), r"D:\".to_string()]);
-                    }
-
-                    if ui
-                        .button("AI Assistant")
-                        .on_hover_text("Analyze scan results and propose cleanups with AI")
-                        .clicked()
-                    {
-                        self.llm_open = !self.llm_open;
-                    }
-
-                    if self.available_update.is_none() {
-                        let checking = self.update_check_job.lock().running;
-                        let chk_btn = egui::Button::new(if checking { "Checking..." } else { "Updates" });
+                            .color(Color32::WHITE),
+                    );
+                    ui.label(
+                        RichText::new(format!("v{}", updater::CURRENT_VERSION))
+                            .small()
+                            .color(MUTED),
+                    );
+                    if let Some(rel) = self.available_update.clone() {
                         if ui
-                            .add_enabled(!checking, chk_btn)
-                            .on_hover_text("Check for newer Drive Analyzer releases")
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Update v{}", rel.version))
+                                        .strong()
+                                        .color(Color32::from_rgb(8, 18, 38)),
+                                )
+                                .fill(GREEN),
+                            )
+                            .on_hover_text("A newer release is available on GitHub")
                             .clicked()
                         {
-                            self.start_update_check(true);
+                            self.update_modal_open = true;
                         }
                     }
+                    if let Some(s) = &self.snapshot {
+                        ui.label(
+                            RichText::new(format!(
+                                "· Last scan {}",
+                                s.generated_at.replace('T', " ").trim_end_matches('Z')
+                            ))
+                            .color(MUTED)
+                            .small(),
+                        );
+                    }
 
-                    if ui
-                        .button("Logs")
-                        .on_hover_text("Open application log file in Explorer")
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if window_control_button(ui, WindowControlKind::Close, is_maximized)
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if window_control_button(
+                            ui,
+                            WindowControlKind::MaximizeRestore,
+                            is_maximized,
+                        )
+                        .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
                         .clicked()
-                    {
-                        if let Some(log_path) = logger::log_file_path() {
-                            reveal_in_explorer(&log_path.to_string_lossy());
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+                        if window_control_button(ui, WindowControlKind::Minimize, is_maximized)
+                            .on_hover_text("Minimize")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        ui.separator();
+
+                        let scan_label = if scan_st.running {
+                            "Scanning…"
                         } else {
-                            self.banner = Some(("Log file is not initialized yet.".to_string(), true));
+                            "Scan Drives"
+                        };
+                        let scan_btn = egui::Button::new(
+                            RichText::new(scan_label)
+                                .strong()
+                                .color(Color32::from_rgb(8, 18, 38)),
+                        )
+                        .fill(ACCENT);
+                        if ui
+                            .add_enabled(!scan_st.running, scan_btn)
+                            .on_hover_text("Scan C:\\ and D:\\ read-only to analyze space and duplicates")
+                            .clicked()
+                        {
+                            self.start_scan(vec![r"C:\".to_string(), r"D:\".to_string()]);
                         }
-                    }
 
-                    if ui
-                        .button("Refresh")
-                        .on_hover_text("Reload latest scan data and cleanup plan from disk")
-                        .clicked()
-                    {
-                        self.reload_from_disk();
-                        self.banner = Some(("Reloaded data from disk.".to_string(), false));
-                    }
+                        if ui
+                            .button("AI Assistant")
+                            .on_hover_text("Analyze scan results and propose cleanups with AI")
+                            .clicked()
+                        {
+                            self.llm_open = !self.llm_open;
+                        }
 
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .desired_width(210.0)
-                            .hint_text("Filter current view..."),
-                    );
+                        let checking = self.update_check_job.lock().running;
+                        ui.menu_button("More", |ui| {
+                            let upd_label = if checking {
+                                "Checking for Updates…"
+                            } else {
+                                "Check for Updates"
+                            };
+                            if ui.add_enabled(!checking, egui::Button::new(upd_label)).clicked() {
+                                self.start_update_check(true);
+                                ui.close_menu();
+                            }
+                            if ui.button("Reload from Disk").clicked() {
+                                self.reload_from_disk();
+                                self.banner = Some(("Reloaded data from disk.".to_string(), false));
+                                ui.close_menu();
+                            }
+                            if ui.button("Open Log File").clicked() {
+                                if let Some(log_path) = logger::log_file_path() {
+                                    reveal_in_explorer(&log_path.to_string_lossy());
+                                } else {
+                                    self.banner =
+                                        Some(("Log file is not initialized yet.".to_string(), true));
+                                }
+                                ui.close_menu();
+                            }
+                        });
+
+                        if self.snapshot.is_some() {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.filter)
+                                    .desired_width(200.0)
+                                    .hint_text("Filter current view..."),
+                            );
+                        }
+                    });
                 });
             });
-            ui.add_space(6.0);
-        });
 
         // Main Body
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let central_frame = egui::Frame::central_panel(&ctx.style())
+            .fill(Color32::from_rgb(13, 17, 23))
+            .inner_margin(egui::Margin::symmetric(16, 14));
+        egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
             // Live Scan Progress Panel
-            if scan_st.running || scan_st.phase == "error" {
+            let show_scan_panel = scan_st.running || scan_st.phase == "error";
+            if show_scan_panel {
                 render_scan_progress_panel(ui, &scan_st);
                 ui.add_space(8.0);
             }
@@ -645,44 +706,60 @@ impl eframe::App for DriveAnalyzerApp {
                 ui.add_space(6.0);
             }
 
-            // KPI Cards
-            self.render_kpis(ui);
-            ui.add_space(10.0);
+            if self.snapshot.is_none() {
+                if !show_scan_panel {
+                    self.render_empty_hero(ui);
+                }
+            } else {
+                // KPI Cards
+                self.render_kpis(ui);
+                ui.add_space(14.0);
 
-            // Tabs
-            ui.horizontal_wrapped(|ui| {
-                for (t, label) in [
-                    (Tab::Proposals, "Cleanup Plan"),
-                    (Tab::Overview, "Overview"),
-                    (Tab::Explorer, "Folder Explorer"),
-                    (Tab::Duplicates, "Duplicates"),
-                    (Tab::Caches, "Caches & Temp"),
-                ] {
-                    let selected = self.tab == t;
-                    let text = if selected {
-                        RichText::new(label).color(Color32::from_rgb(8, 18, 38)).strong()
-                    } else {
-                        RichText::new(label).color(MUTED)
-                    };
-                    let btn = egui::Button::new(text).fill(if selected { ACCENT } else { CARD_BG });
-                    if ui.add(btn).clicked() {
-                        self.tab = t;
+                // Tabs
+                egui::Frame::default()
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (t, label) in [
+                                (Tab::Proposals, "Cleanup Plan"),
+                                (Tab::Overview, "Overview"),
+                                (Tab::Explorer, "Folder Explorer"),
+                                (Tab::Duplicates, "Duplicates"),
+                                (Tab::Caches, "Caches & Temp"),
+                            ] {
+                                let selected = self.tab == t;
+                                let text = if selected {
+                                    RichText::new(label).color(Color32::from_rgb(8, 18, 38)).strong()
+                                } else {
+                                    RichText::new(label).color(MUTED)
+                                };
+                                let btn = egui::Button::new(text)
+                                    .fill(if selected { ACCENT } else { Color32::TRANSPARENT })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6));
+                                if ui.add(btn).clicked() {
+                                    self.tab = t;
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(14.0);
+
+                // Tab Content
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    match self.tab {
+                        Tab::Proposals => self.render_proposals_tab(ui),
+                        Tab::Overview => self.render_overview_tab(ui),
+                        Tab::Explorer => self.render_explorer_tab(ui),
+                        Tab::Duplicates => self.render_duplicates_tab(ui),
+                        Tab::Caches => self.render_caches_tab(ui),
                     }
-                }
-            });
-            ui.separator();
-            ui.add_space(6.0);
-
-            // Tab Content
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                match self.tab {
-                    Tab::Proposals => self.render_proposals_tab(ui),
-                    Tab::Overview => self.render_overview_tab(ui),
-                    Tab::Explorer => self.render_explorer_tab(ui),
-                    Tab::Duplicates => self.render_duplicates_tab(ui),
-                    Tab::Caches => self.render_caches_tab(ui),
-                }
-            });
+                });
+            }
         });
 
         // Modals
@@ -694,91 +771,103 @@ impl eframe::App for DriveAnalyzerApp {
 }
 
 impl DriveAnalyzerApp {
-    fn render_kpis(&mut self, ui: &mut egui::Ui) {
-        let Some(s) = &self.snapshot else {
-            let scan_running = self.scan_progress.snapshot().running;
-            let mut trigger_scan = false;
+    fn render_empty_hero(&mut self, ui: &mut egui::Ui) {
+        let mut trigger_scan = false;
+        ui.add_space(28.0);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(640.0);
             card_frame(BORDER).show(ui, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if let Some(tex) = &self.brand_icon {
                         ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(48.0, 48.0)));
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                     }
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("Analyze & Reclaim Disk Space")
-                                .size(17.0)
+                                .size(18.0)
                                 .strong()
                                 .color(Color32::WHITE),
                         );
-                        ui.label(
-                            RichText::new(
-                                "Run a fast, read-only scan across your drives to find safe caches, oversized folders, and exact duplicate files. Nothing is deleted without your explicit confirmation.",
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Run a fast, read-only scan across your drives to find safe caches, oversized folders, and exact duplicate files. Nothing is deleted without your explicit confirmation.",
+                                )
+                                .color(MUTED),
                             )
-                            .color(MUTED),
+                            .wrap(),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(10.0);
                         let cta = egui::Button::new(
                             RichText::new("Start Drive Scan (C:\\ & D:\\)")
                                 .strong()
                                 .color(Color32::from_rgb(8, 18, 38)),
                         )
                         .fill(ACCENT);
-                        if ui.add_enabled(!scan_running, cta).clicked() {
+                        if ui.add(cta).clicked() {
                             trigger_scan = true;
                         }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(10.0);
             });
-            if trigger_scan {
-                self.start_scan(vec![r"C:\".to_string(), r"D:\".to_string()]);
-            }
+        });
+        if trigger_scan {
+            self.start_scan(vec![r"C:\".to_string(), r"D:\".to_string()]);
+        }
+    }
+
+    fn render_kpis(&self, ui: &mut egui::Ui) {
+        let Some(s) = &self.snapshot else {
             return;
         };
         let total_used: u64 = s.drives.iter().map(|d| d.used_bytes).sum();
         let total_free: u64 = s.drives.iter().map(|d| d.free_bytes).sum();
+        let total_dups = s
+            .summary
+            .cross_drive_user_dup_bytes
+            .saturating_add(s.summary.same_drive_user_dup_bytes);
         let queued: Vec<&CleanupProposal> = self.proposals.iter().filter(|p| p.status == "approved").collect();
         let queued_bytes: u64 = queued.iter().map(|p| p.estimated_bytes).sum();
 
         let cards = [
             (
-                "TOTAL USED / FREE",
+                "STORAGE USED",
                 fmt_bytes(total_used),
                 format!("{} free across {} drives", fmt_bytes(total_free), s.drives.len()),
                 Color32::WHITE,
             ),
             (
-                "SAFE CACHES & TEMP",
+                "SAFE TO CLEAN",
                 fmt_bytes(s.summary.safe_reclaimable_bytes),
-                "Google DriveFS, GPU caches, Temp, Recycle Bin".to_string(),
+                "DriveFS, GPU caches, Temp, Recycle Bin".to_string(),
                 GREEN,
             ),
             (
-                "CROSS-DRIVE DUPS",
-                fmt_bytes(s.summary.cross_drive_user_dup_bytes),
-                "Identical files found across drives".to_string(),
+                "DUPLICATES",
+                fmt_bytes(total_dups),
+                format!(
+                    "{} cross-drive · {} same-drive",
+                    fmt_bytes(s.summary.cross_drive_user_dup_bytes),
+                    fmt_bytes(s.summary.same_drive_user_dup_bytes)
+                ),
                 ACCENT,
             ),
             (
-                "SAME-DRIVE DUPS",
-                fmt_bytes(s.summary.same_drive_user_dup_bytes),
-                "Identical files on the same drive".to_string(),
-                PURPLE,
-            ),
-            (
-                "QUEUED FOR CLEANUP",
+                "QUEUED",
                 fmt_bytes(queued_bytes),
-                format!("{} queued / {} total proposals", queued.len(), self.proposals.len()),
+                format!("{} queued of {} proposals", queued.len(), self.proposals.len()),
                 AMBER,
             ),
         ];
 
-        ui.columns(5, |cols| {
+        ui.columns(4, |cols| {
             for (i, (lbl, val, sub, color)) in cards.iter().enumerate() {
                 card_frame(BORDER).show(&mut cols[i], |ui| {
-                    ui.set_min_height(64.0);
+                    ui.set_min_height(60.0);
                     ui.label(RichText::new(*lbl).small().color(MUTED));
                     ui.label(RichText::new(val).size(20.0).strong().color(*color));
                     ui.label(RichText::new(sub).small().color(MUTED));
@@ -801,15 +890,15 @@ impl DriveAnalyzerApp {
         card_frame(BORDER).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("Actionable Cleanup Proposals ({})", self.proposals.len()))
+                    RichText::new(format!("Cleanup Plan ({})", self.proposals.len()))
                         .size(15.0)
                         .strong(),
                 );
                 ui.checkbox(&mut self.hide_skipped, "Hide Skipped");
-                ui.checkbox(&mut self.hide_executed, "Hide Executed");
+                ui.checkbox(&mut self.hide_executed, "Hide Cleaned");
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let clean_label = format!("Clean Queued Items ({} · {})", queued.len(), fmt_bytes(queued_bytes));
+                    let clean_label = format!("Clean Queued ({} · {})", queued.len(), fmt_bytes(queued_bytes));
                     let clean_btn = egui::Button::new(
                         RichText::new(clean_label)
                             .strong()
@@ -833,13 +922,8 @@ impl DriveAnalyzerApp {
                     }
                 });
             });
-            ui.label(
-                RichText::new("Nothing is deleted without your explicit confirmation. Queue items with 'Queue for Cleanup', or click 'Clean Now…' on a card to review & execute via Windows Recycle Bin.")
-                    .small()
-                    .color(MUTED),
-            );
         });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
         let mut actions: Vec<(String, &'static str)> = Vec::new();
         let mut clean_single: Option<CleanupProposal> = None;
@@ -866,65 +950,84 @@ impl DriveAnalyzerApp {
                 _ => BORDER,
             };
 
-            egui::Frame::default()
-                .fill(CARD_BG_2)
-                .stroke(Stroke::new(1.0_f32, border_c))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let tier_c = match p.tier.as_str() {
-                            "safe" => GREEN,
-                            "caution" => ROSE,
-                            _ => AMBER,
-                        };
-                        pill(ui, &p.tier.to_ascii_uppercase(), tier_c);
-                        pill(ui, &p.source, PURPLE);
-                        let st_label = match p.status.as_str() {
-                            "approved" => "QUEUED",
-                            "dismissed" => "SKIPPED",
-                            "executed" => "CLEANED",
-                            _ => "PENDING",
-                        };
-                        pill(ui, st_label, MUTED);
-                        ui.label(RichText::new(&p.title).strong().color(Color32::WHITE));
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // Subtle Discard Card (does NOT delete disk files)
-                            if ui
-                                .add(egui::Button::new(RichText::new("Discard Card").color(MUTED)).fill(Color32::TRANSPARENT))
-                                .on_hover_text("Removes this suggestion card from the list only; does not delete any files on disk")
-                                .clicked()
-                            {
-                                discard_id = Some(p.id.clone());
+            ui.push_id(&p.id, |ui| {
+                egui::Frame::default()
+                    .fill(CARD_BG_2)
+                    .stroke(Stroke::new(1.0_f32, border_c))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        // Row 1: Header (1 tier chip, optional non-pending status chip, title, size)
+                        ui.horizontal(|ui| {
+                            let tier_c = match p.tier.as_str() {
+                                "safe" => GREEN,
+                                "caution" => ROSE,
+                                _ => AMBER,
+                            };
+                            pill(ui, &p.tier.to_ascii_uppercase(), tier_c);
+                            match p.status.as_str() {
+                                "approved" => pill(ui, "QUEUED", GREEN),
+                                "dismissed" => pill(ui, "SKIPPED", MUTED),
+                                "executed" => pill(ui, "CLEANED", ACCENT),
+                                _ => {}
                             }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(fmt_bytes(p.estimated_bytes))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    let display_title = display_proposal_title(&p.title, p.estimated_bytes);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(display_title).strong().color(Color32::WHITE),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            });
+                        });
 
-                            // Skip (Keep Files) / Restore
-                            let skip_label = if p.status == "dismissed" { "Restore" } else { "Skip (Keep Files)" };
-                            let next_skip = if p.status == "dismissed" { "pending" } else { "dismissed" };
-                            if ui
-                                .button(skip_label)
-                                .on_hover_text("Mark as skipped so future scans remember you want to keep these files")
-                                .clicked()
-                            {
-                                actions.push((p.id.clone(), next_skip));
-                            }
+                        ui.add_space(6.0);
+                        // Row 2: Wrapped rationale
+                        ui.add(egui::Label::new(RichText::new(&p.rationale).color(MUTED)).wrap());
 
-                            // Clean Now…
-                            if ui
-                                .add_enabled(!clean_running && !p.paths.is_empty(), egui::Button::new("Clean Now…"))
-                                .on_hover_text("Open confirmation prompt to clean this proposal's paths now")
-                                .clicked()
-                            {
-                                clean_single = Some(p.clone());
-                            }
+                        // Row 3: Keep path & expandable Target paths
+                        if let Some(keep) = &p.keep_path {
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("KEEP: {}", keep)).monospace().small().color(GREEN));
+                                if ui.small_button("Open").clicked() {
+                                    reveal_in_explorer(keep);
+                                }
+                            });
+                        }
 
-                            // Queue for Cleanup / Queued ✓
+                        if !p.paths.is_empty() {
+                            ui.add_space(if p.keep_path.is_some() { 6.0 } else { 8.0 });
+                            egui::CollapsingHeader::new(format!("Target paths ({})", p.paths.len()))
+                                .id_salt(("target_paths", &p.id))
+                                .show(ui, |ui| {
+                                    for path in &p.paths {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new(path).monospace().small().color(MUTED));
+                                            if ui.small_button("Open").clicked() {
+                                                reveal_in_explorer(path);
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+
+                        ui.add_space(10.0);
+                        // Row 4: Quiet Action Footer
+                        ui.horizontal_wrapped(|ui| {
                             let is_queued = p.status == "approved";
-                            let q_label = if is_queued { "Queued ✓" } else { "Queue for Cleanup" };
+                            let q_label = if is_queued { "Queued ✓" } else { "Queue" };
                             let next_q = if is_queued { "pending" } else { "approved" };
                             let q_btn = egui::Button::new(RichText::new(q_label).color(GREEN))
-                                .fill(Color32::from_rgba_unmultiplied(52, 211, 153, 35))
+                                .fill(Color32::from_rgba_unmultiplied(52, 211, 153, 28))
                                 .stroke(Stroke::new(1.0_f32, GREEN));
                             if ui
                                 .add(q_btn)
@@ -934,34 +1037,37 @@ impl DriveAnalyzerApp {
                                 actions.push((p.id.clone(), next_q));
                             }
 
-                            ui.label(RichText::new(fmt_bytes(p.estimated_bytes)).strong());
-                        });
-                    });
-
-                    ui.add_space(4.0);
-                    ui.label(&p.rationale);
-
-                    if let Some(keep) = &p.keep_path {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("KEEP: {}", keep)).monospace().small().color(GREEN));
-                            if ui.small_button("Open").clicked() {
-                                reveal_in_explorer(keep);
+                            if ui
+                                .add_enabled(!clean_running && !p.paths.is_empty(), egui::Button::new("Clean…"))
+                                .on_hover_text("Open confirmation prompt to clean this proposal's paths now")
+                                .clicked()
+                            {
+                                clean_single = Some(p.clone());
                             }
-                        });
-                    }
 
-                    ui.collapsing(format!("Target paths ({})", p.paths.len()), |ui| {
-                        for path in &p.paths {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(path).monospace().small().color(MUTED));
-                                if ui.small_button("Open").clicked() {
-                                    reveal_in_explorer(path);
+                            let skip_label = if p.status == "dismissed" { "Restore" } else { "Skip" };
+                            let next_skip = if p.status == "dismissed" { "pending" } else { "dismissed" };
+                            if ui
+                                .button(skip_label)
+                                .on_hover_text("Mark as skipped so future scans remember you want to keep these files")
+                                .clicked()
+                            {
+                                actions.push((p.id.clone(), next_skip));
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(egui::Button::new(RichText::new("×").color(MUTED)).fill(Color32::TRANSPARENT))
+                                    .on_hover_text("Remove card from list (keeps files on disk)")
+                                    .clicked()
+                                {
+                                    discard_id = Some(p.id.clone());
                                 }
                             });
-                        }
+                        });
                     });
-                });
-            ui.add_space(6.0);
+            });
+            ui.add_space(10.0);
         }
 
         let mut changed = false;
@@ -1345,40 +1451,39 @@ impl DriveAnalyzerApp {
             ),
         ] {
             card_frame(BORDER).show(ui, |ui| {
-                ui.label(RichText::new(title).size(15.0).strong());
-                for g in list.iter().take(35) {
+                ui.label(RichText::new(&title).size(15.0).strong());
+                for (idx, g) in list.iter().take(35).enumerate() {
                     if !q.is_empty()
                         && !g.name.to_ascii_lowercase().contains(&q)
                         && !g.suggested_keep.to_ascii_lowercase().contains(&q)
                     {
                         continue;
                     }
-                    ui.collapsing(
-                        format!(
-                            "{} · {} copies · {} reclaimable",
-                            g.name,
-                            g.count,
-                            fmt_bytes(g.reclaimable_bytes)
-                        ),
-                        |ui| {
-                            ui.label(
-                                RichText::new(format!("KEEP: {}", g.suggested_keep))
-                                    .monospace()
-                                    .small()
-                                    .color(GREEN),
-                            );
-                            for c in &g.copies {
-                                if c.path != g.suggested_keep {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&c.path).monospace().small().color(MUTED));
-                                        if ui.small_button("Open").clicked() {
-                                            reveal_in_explorer(&c.path);
-                                        }
-                                    });
-                                }
+                    egui::CollapsingHeader::new(format!(
+                        "{} · {} copies · {} reclaimable",
+                        g.name,
+                        g.count,
+                        fmt_bytes(g.reclaimable_bytes)
+                    ))
+                    .id_salt(("dup_group", &title, idx, &g.name, &g.suggested_keep))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("KEEP: {}", g.suggested_keep))
+                                .monospace()
+                                .small()
+                                .color(GREEN),
+                        );
+                        for c in &g.copies {
+                            if c.path != g.suggested_keep {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&c.path).monospace().small().color(MUTED));
+                                    if ui.small_button("Open").clicked() {
+                                        reveal_in_explorer(&c.path);
+                                    }
+                                });
                             }
-                        },
-                    );
+                        }
+                    });
                 }
             });
             ui.add_space(8.0);
@@ -1401,23 +1506,27 @@ impl DriveAnalyzerApp {
                 .strong(),
             );
             for cat in &s.safe_reclaimable.categories {
-                ui.collapsing(
-                    format!("{} — {} ({} files)", cat.category, fmt_bytes(cat.bytes), cat.files),
-                    |ui| {
-                        for loc in &cat.top_locations {
-                            if !q.is_empty() && !loc.path.to_ascii_lowercase().contains(&q) {
-                                continue;
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(fmt_bytes(loc.bytes)).strong());
-                                ui.label(RichText::new(&loc.path).monospace().small());
-                                if ui.small_button("Open").clicked() {
-                                    reveal_in_explorer(&loc.path);
-                                }
-                            });
+                egui::CollapsingHeader::new(format!(
+                    "{} — {} ({} files)",
+                    cat.category,
+                    fmt_bytes(cat.bytes),
+                    cat.files
+                ))
+                .id_salt(("cache_cat", &cat.category))
+                .show(ui, |ui| {
+                    for loc in &cat.top_locations {
+                        if !q.is_empty() && !loc.path.to_ascii_lowercase().contains(&q) {
+                            continue;
                         }
-                    },
-                );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(fmt_bytes(loc.bytes)).strong());
+                            ui.label(RichText::new(&loc.path).monospace().small());
+                            if ui.small_button("Open").clicked() {
+                                reveal_in_explorer(&loc.path);
+                            }
+                        });
+                    }
+                });
             }
         });
         ui.add_space(8.0);
@@ -1459,18 +1568,21 @@ impl DriveAnalyzerApp {
                 .strong(),
             );
             for g in &s.review_candidates.multi_version_groups {
-                ui.collapsing(
-                    format!("{} — {} reclaimable", g.product_key, fmt_bytes(g.reclaimable_bytes)),
-                    |ui| {
-                        for it in &g.items {
-                            ui.label(
-                                RichText::new(format!("{} ({}) — {}", it.path, it.version, fmt_bytes(it.size)))
-                                    .monospace()
-                                    .small(),
-                            );
-                        }
-                    },
-                );
+                egui::CollapsingHeader::new(format!(
+                    "{} — {} reclaimable",
+                    g.product_key,
+                    fmt_bytes(g.reclaimable_bytes)
+                ))
+                .id_salt(("multi_ver", &g.product_key))
+                .show(ui, |ui| {
+                    for it in &g.items {
+                        ui.label(
+                            RichText::new(format!("{} ({}) — {}", it.path, it.version, fmt_bytes(it.size)))
+                                .monospace()
+                                .small(),
+                        );
+                    }
+                });
             }
             for a in &s.review_candidates.archive_extracted_pairs {
                 ui.label(
@@ -1854,20 +1966,154 @@ impl DriveAnalyzerApp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowControlKind {
+    Minimize,
+    MaximizeRestore,
+    Close,
+}
+
+fn handle_frameless_window_chrome(ctx: &egui::Context) {
+    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_maximized {
+        return;
+    }
+
+    let screen = ctx.screen_rect();
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("frameless_window_border"),
+    ))
+    .rect_stroke(
+        screen.shrink(0.5),
+        CornerRadius::ZERO,
+        Stroke::new(1.0_f32, BORDER),
+        egui::StrokeKind::Inside,
+    );
+
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+
+    let m = 5.0;
+    let left = pos.x <= screen.left() + m;
+    let right = pos.x >= screen.right() - m;
+    let top = pos.y <= screen.top() + m;
+    let bottom = pos.y >= screen.bottom() - m;
+
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+        (_, true, true, _) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+        (true, _, _, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+        (_, true, _, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+        (true, _, _, _) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+        (_, true, _, _) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+        (_, _, true, _) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+        (_, _, _, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+        _ => None,
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}
+
+fn window_control_button(
+    ui: &mut egui::Ui,
+    kind: WindowControlKind,
+    is_maximized: bool,
+) -> egui::Response {
+    let desired = egui::vec2(36.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        if hovered {
+            let bg = if kind == WindowControlKind::Close {
+                Color32::from_rgb(220, 38, 38)
+            } else {
+                Color32::from_rgb(38, 47, 64)
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+        }
+        let fg = if hovered { Color32::WHITE } else { MUTED };
+        let stroke = Stroke::new(1.35_f32, fg);
+        let c = rect.center();
+        let p = ui.painter();
+
+        match kind {
+            WindowControlKind::Minimize => {
+                p.line_segment(
+                    [egui::pos2(c.x - 5.0, c.y + 1.0), egui::pos2(c.x + 5.0, c.y + 1.0)],
+                    stroke,
+                );
+            }
+            WindowControlKind::MaximizeRestore => {
+                if is_maximized {
+                    let front = egui::Rect::from_center_size(
+                        egui::pos2(c.x - 1.2, c.y + 1.2),
+                        egui::vec2(8.0, 8.0),
+                    );
+                    let back_offset = egui::vec2(2.4, -2.4);
+                    p.line_segment(
+                        [
+                            front.left_top() + egui::vec2(0.0, back_offset.y),
+                            front.right_top() + back_offset,
+                        ],
+                        stroke,
+                    );
+                    p.line_segment(
+                        [
+                            front.right_top() + back_offset,
+                            front.right_bottom() + back_offset,
+                        ],
+                        stroke,
+                    );
+                    p.rect_stroke(front, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
+                } else {
+                    let sq = egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0));
+                    p.rect_stroke(sq, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
+                }
+            }
+            WindowControlKind::Close => {
+                let r = 4.5;
+                p.line_segment([egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)], stroke);
+                p.line_segment([egui::pos2(c.x + r, c.y - r), egui::pos2(c.x - r, c.y + r)], stroke);
+            }
+        }
+    }
+    resp
+}
+
+fn display_proposal_title(title: &str, estimated_bytes: u64) -> String {
+    let size_str = fmt_bytes(estimated_bytes);
+    let exact_suffix = format!(" ({})", size_str);
+    if let Some(stripped) = title.strip_suffix(&exact_suffix) {
+        return stripped.trim_end().to_string();
+    }
+    let shared_prefix = format!("({} shared across ", size_str);
+    if title.contains(&shared_prefix) {
+        return title.replace(&shared_prefix, "(shared across ");
+    }
+    title.to_string()
+}
+
 fn card_frame(border_color: Color32) -> egui::Frame {
     egui::Frame::default()
         .fill(CARD_BG)
         .stroke(Stroke::new(1.0_f32, border_color))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(12.0)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(16, 14))
 }
 
 fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::default()
-        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32))
-        .stroke(Stroke::new(1.0_f32, color))
-        .corner_radius(CornerRadius::same(20))
-        .inner_margin(egui::Margin::symmetric(8, 2))
+        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(7, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).small().strong().color(color));
         });
