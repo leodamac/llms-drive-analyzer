@@ -130,6 +130,7 @@ struct LlmsAnalyzerApp {
     ui_scale: f32,
     subtab: usize,
     filter: String,
+    visible_limit: usize,
     banner: Option<(String, bool)>,
 }
 
@@ -151,6 +152,7 @@ impl Default for LlmsAnalyzerApp {
             ui_scale: 1.0,
             subtab: 0,
             filter: String::new(),
+            visible_limit: 150,
             banner: None,
         }
     }
@@ -400,7 +402,7 @@ impl eframe::App for LlmsAnalyzerApp {
                 .map(|b| b.multi_harness.total_groups)
                 .unwrap_or(0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (idx, label) in [
                     (0, format!("Artifacts ({})", art_count)),
                     (1, format!("Config Doctor ({})", doc_count)),
@@ -409,13 +411,14 @@ impl eframe::App for LlmsAnalyzerApp {
                 ] {
                     if ui.selectable_label(self.subtab == idx, label).clicked() {
                         self.subtab = idx;
+                        self.visible_limit = 150;
                     }
                 }
-                ui.add_space(12.0);
+                ui.add_space(8.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
                         .hint_text("Filter by harness, kind, path...")
-                        .desired_width(260.0),
+                        .desired_width(240.0),
                 );
             });
 
@@ -425,7 +428,7 @@ impl eframe::App for LlmsAnalyzerApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| match self.subtab {
-                    0 => render_artifacts(ui, self.bundle.as_ref(), &q, pal),
+                    0 => render_artifacts(ui, self.bundle.as_ref(), &q, &mut self.visible_limit, pal),
                     1 => render_doctor(ui, self.bundle.as_ref(), &q, pal),
                     2 => {
                         if let Some((src, dst)) = render_drift(ui, self.bundle.as_ref(), &q, pal) {
@@ -507,11 +510,19 @@ impl eframe::App for LlmsAnalyzerApp {
     }
 }
 
-fn render_artifacts(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, pal: Palette) {
+fn render_artifacts(
+    ui: &mut egui::Ui,
+    bundle: Option<&AiAuditBundle>,
+    q: &str,
+    visible_limit: &mut usize,
+    pal: Palette,
+) {
     let Some(bundle) = bundle else {
         ui.label(RichText::new("Click 'Scan AI (Normal)' or 'Deep Scan (All Drives)' to start.").color(pal.muted));
         return;
     };
+    let mut matched = 0usize;
+    let mut shown = 0usize;
     for a in &bundle.scan.artifacts {
         if !q.is_empty()
             && !a.path.to_lowercase().contains(q)
@@ -521,6 +532,11 @@ fn render_artifacts(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, 
         {
             continue;
         }
+        matched += 1;
+        if shown >= *visible_limit {
+            continue;
+        }
+        shown += 1;
         egui::Frame::new()
             .fill(pal.card_bg)
             .stroke(Stroke::new(1.0, pal.border))
@@ -546,6 +562,15 @@ fn render_artifacts(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, 
                 ui.label(RichText::new(&a.path).monospace().small().color(pal.muted));
             });
         ui.add_space(4.0);
+    }
+    if matched > shown {
+        ui.add_space(6.0);
+        if ui
+            .button(format!("Show more ({} of {} shown)", shown, matched))
+            .clicked()
+        {
+            *visible_limit += 150;
+        }
     }
 }
 
@@ -644,20 +669,22 @@ fn render_drift(
                         sync_req = Some((g.paths[0].clone(), g.paths[g.paths.len() - 1].clone()));
                     }
                     if !g.diff_lines.is_empty() {
-                        ui.collapsing("Show git diff", |ui| {
-                            for dl in &g.diff_lines {
-                                let color = match dl.tag.as_str() {
-                                    "+" => pal.green,
-                                    "-" => pal.rose,
-                                    _ => pal.muted,
-                                };
-                                ui.label(
-                                    RichText::new(format!("{}{}", dl.tag, dl.text.trim_end_matches('\n')))
-                                        .monospace()
-                                        .small()
-                                        .color(color),
-                                );
-                            }
+                        ui.push_id((&g.canonical_name, &g.kind), |ui| {
+                            ui.collapsing("Show git diff", |ui| {
+                                for dl in &g.diff_lines {
+                                    let color = match dl.tag.as_str() {
+                                        "+" => pal.green,
+                                        "-" => pal.rose,
+                                        _ => pal.muted,
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{}{}", dl.tag, dl.text.trim_end_matches('\n')))
+                                            .monospace()
+                                            .small()
+                                            .color(color),
+                                    );
+                                }
+                            });
                         });
                     }
                 }
