@@ -1,0 +1,498 @@
+//! Config Doctor / Spec Linter for AI agents, harnesses, plugins, skills, rules, and MCPs.
+
+use super::catalog::{AiArtifact, AiArtifactKind, AiHarness, AiScope};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+
+pub const RULE_MCP_HARDCODED_SECRET: &str = "MCP001-HARDCODED-SECRET";
+pub const RULE_MCP_YAML_NO_SERVERS: &str = "MCP002-YAML-NO-SERVERS";
+pub const RULE_MCP_INVALID_JSON: &str = "MCP003-INVALID-JSON";
+pub const RULE_MCP_VSCODE_WRONG_KEY: &str = "MCP004-VSCODE-WRONG-KEY";
+pub const RULE_MCP_ZED_WRONG_KEY: &str = "MCP005-ZED-WRONG-KEY";
+pub const RULE_MCP_MISSING_TRANSPORT: &str = "MCP006-MISSING-TRANSPORT";
+pub const RULE_MCP_LEGACY_SERVERURL: &str = "MCP007-LEGACY-SERVERURL";
+pub const RULE_MCP_LEGACY_SSE: &str = "MCP008-LEGACY-SSE";
+pub const RULE_MCP_BROKEN_COMMAND: &str = "MCP009-BROKEN-COMMAND-PATH";
+pub const RULE_SKILL_MISSING_FM: &str = "SKILL001-MISSING-FRONTMATTER";
+pub const RULE_SKILL_MISSING_DESC: &str = "SKILL003-MISSING-DESCRIPTION";
+pub const RULE_LEGACY_CURSORRULES: &str = "RULE001-LEGACY-CURSORRULES";
+pub const RULE_COPILOT_WRONG_DIR: &str = "RULE003-COPILOT-WRONG-DIR";
+pub const RULE_PLUG_MISPLACED_HOOKS: &str = "PLUG002-MISPLACED-HOOKS";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiagSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl DiagSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Error => "ERROR",
+            Self::Warning => "WARN",
+            Self::Info => "INFO",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigDiagnostic {
+    pub severity: DiagSeverity,
+    pub rule_id: String,
+    pub harness: String,
+    pub path: String,
+    pub message: String,
+    pub suggested_fix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub errors: usize,
+    pub warnings: usize,
+    pub infos: usize,
+    pub diagnostics: Vec<ConfigDiagnostic>,
+}
+
+pub fn run_doctor(artifacts: &[AiArtifact]) -> DoctorReport {
+    let mut diags = Vec::new();
+    for a in artifacts {
+        match a.kind {
+            AiArtifactKind::McpConfig => validate_mcp_config(a, &mut diags),
+            AiArtifactKind::Skill => validate_skill(a, &mut diags),
+            AiArtifactKind::Rule => validate_rule(a, &mut diags),
+            AiArtifactKind::Plugin => validate_plugin(a, &mut diags),
+            AiArtifactKind::Manifest => validate_manifest(a, &mut diags),
+            AiArtifactKind::Hook => validate_hook(a, &mut diags),
+            _ => {}
+        }
+    }
+
+    let errors = diags.iter().filter(|d| d.severity == DiagSeverity::Error).count();
+    let warnings = diags.iter().filter(|d| d.severity == DiagSeverity::Warning).count();
+    let infos = diags.iter().filter(|d| d.severity == DiagSeverity::Info).count();
+
+    DoctorReport {
+        errors,
+        warnings,
+        infos,
+        diagnostics: diags,
+    }
+}
+
+fn push_diag(
+    out: &mut Vec<ConfigDiagnostic>,
+    severity: DiagSeverity,
+    rule_id: &str,
+    a: &AiArtifact,
+    message: impl Into<String>,
+    suggested_fix: impl Into<String>,
+) {
+    out.push(ConfigDiagnostic {
+        severity,
+        rule_id: rule_id.to_string(),
+        harness: a.harness.as_str().to_string(),
+        path: a.path.clone(),
+        message: message.into(),
+        suggested_fix: suggested_fix.into(),
+    });
+}
+
+fn looks_like_hardcoded_secret(text: &str) -> bool {
+    let markers = [
+        "sk-ant-", "sk-proj-", "sk-live-", "ghp_", "github_pat_", "AIzaSy", "xoxb-", "xoxp-",
+    ];
+    markers.iter().any(|m| text.contains(m))
+}
+
+fn validate_mcp_config(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
+    let p = Path::new(&a.path);
+    let Ok(text) = fs::read_to_string(p) else {
+        return;
+    };
+
+    if a.scope == AiScope::Project && looks_like_hardcoded_secret(&text) {
+        push_diag(
+            out,
+            DiagSeverity::Error,
+            RULE_MCP_HARDCODED_SECRET,
+            a,
+            "Possible hardcoded API key/token detected inside a project-scoped MCP config.",
+            "Move secrets to environment variables or user-level global config and rotate the key.",
+        );
+    }
+
+    if a.path.to_lowercase().ends_with(".yaml") || a.path.to_lowercase().ends_with(".yml") {
+        // Basic YAML check for Hermes / Continue / Trae
+        if !text.contains("mcp_servers") && !text.contains("mcpServers") {
+            push_diag(
+                out,
+                DiagSeverity::Info,
+                RULE_MCP_YAML_NO_SERVERS,
+                a,
+                "YAML config does not declare an `mcp_servers` or `mcpServers` block.",
+                "Add `mcp_servers:` if you intend to expose MCP tools from this file.",
+            );
+        }
+        return;
+    }
+
+    let val: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            push_diag(
+                out,
+                DiagSeverity::Error,
+                RULE_MCP_INVALID_JSON,
+                a,
+                format!("Invalid JSON syntax: {}", e),
+                "Fix JSON syntax (check trailing commas or unquoted keys).",
+            );
+            return;
+        }
+    };
+
+    // Harness-specific root key validation
+    match a.harness {
+        AiHarness::VsCode => {
+            if val.get("servers").is_none() && val.get("mcpServers").is_some() {
+                push_diag(
+                    out,
+                    DiagSeverity::Error,
+                    RULE_MCP_VSCODE_WRONG_KEY,
+                    a,
+                    "VS Code `mcp.json` uses `\"servers\"`, not `\"mcpServers\"`.",
+                    "Rename top-level key `\"mcpServers\"` to `\"servers\"`.",
+                );
+            }
+        }
+        AiHarness::Zed
+            if val.get("context_servers").is_none() && val.get("mcpServers").is_some() =>
+        {
+            push_diag(
+                out,
+                DiagSeverity::Error,
+                RULE_MCP_ZED_WRONG_KEY,
+                a,
+                "Zed `settings.json` uses `\"context_servers\"`, not `\"mcpServers\"`.",
+                "Rename `\"mcpServers\"` to `\"context_servers\"`.",
+            );
+        }
+        _ => {}
+    }
+
+    let servers_obj = val
+        .get("mcpServers")
+        .or_else(|| val.get("servers"))
+        .or_else(|| val.get("context_servers"))
+        .and_then(|v| v.as_object());
+
+    if let Some(servers) = servers_obj {
+        for (name, cfg) in servers {
+            let has_cmd = cfg.get("command").and_then(|v| v.as_str()).is_some();
+            let url = cfg
+                .get("url")
+                .or_else(|| cfg.get("serverUrl"))
+                .and_then(|v| v.as_str());
+
+            if !has_cmd && url.is_none() {
+                push_diag(
+                    out,
+                    DiagSeverity::Error,
+                    RULE_MCP_MISSING_TRANSPORT,
+                    a,
+                    format!("Server `{}` has neither `command` (stdio) nor `url` (HTTP).", name),
+                    "Define either `command` (+ optional `args`) or `url`.",
+                );
+            }
+
+            if a.harness == AiHarness::Antigravity {
+                if cfg.get("serverUrl").is_some() {
+                    push_diag(
+                        out,
+                        DiagSeverity::Warning,
+                        RULE_MCP_LEGACY_SERVERURL,
+                        a,
+                        format!("Server `{}` uses legacy key `serverUrl`.", name),
+                        "Prefer `\"url\"` per current Antigravity MCP spec.",
+                    );
+                }
+                if let Some(u) = url {
+                    if u.ends_with("/sse") {
+                        push_diag(
+                            out,
+                            DiagSeverity::Error,
+                            RULE_MCP_LEGACY_SSE,
+                            a,
+                            format!("Server `{}` points to legacy `/sse` endpoint ({}).", name, u),
+                            "Antigravity requires Streamable HTTP (`/mcp`) or a stdio bridge like `mcp-remote`.",
+                        );
+                    }
+                }
+            }
+
+            if let Some(cmd) = cfg.get("command").and_then(|v| v.as_str()) {
+                let cmd_path = Path::new(cmd);
+                if (cmd.contains('/') || cmd.contains('\\')) && !cmd_path.exists() {
+                    push_diag(
+                        out,
+                        DiagSeverity::Error,
+                        RULE_MCP_BROKEN_COMMAND,
+                        a,
+                        format!("Server `{}` command path does not exist: {}", name, cmd),
+                        "Update `command` to a valid executable path or binary on PATH.",
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn validate_skill(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
+    match &a.frontmatter {
+        None => push_diag(
+            out,
+            DiagSeverity::Error,
+            RULE_SKILL_MISSING_FM,
+            a,
+            "SKILL.md is missing YAML frontmatter (`--- ... ---`).",
+            "Add YAML frontmatter with `name` and `description` for progressive disclosure.",
+        ),
+        Some(fm) => {
+            if fm.name.as_deref().unwrap_or("").is_empty() {
+                push_diag(
+                    out,
+                    DiagSeverity::Warning,
+                    "SKILL002-MISSING-NAME",
+                    a,
+                    "SKILL.md frontmatter is missing `name`.",
+                    "Add `name: <skill-id>` to frontmatter.",
+                );
+            }
+            if fm.description.as_deref().unwrap_or("").is_empty() {
+                push_diag(
+                    out,
+                    DiagSeverity::Error,
+                    RULE_SKILL_MISSING_DESC,
+                    a,
+                    "SKILL.md frontmatter is missing `description` (agents won't know when to activate it).",
+                    "Add a concise `description:` explaining when to trigger this skill.",
+                );
+            }
+        }
+    }
+
+    if a.lines > 500 {
+        push_diag(
+            out,
+            DiagSeverity::Warning,
+            "SKILL004-OVERSIZED",
+            a,
+            format!("SKILL.md has {} lines (~{} tokens), exceeding the 500-line guideline.", a.lines, a.tokens_est),
+            "Split reference material into `./docs/*.md` files linked from SKILL.md.",
+        );
+    }
+}
+
+fn validate_rule(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
+    let fname = Path::new(&a.path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let full_lower = a.path.replace('\\', "/").to_lowercase();
+
+    if fname == ".cursorrules" {
+        push_diag(
+            out,
+            DiagSeverity::Warning,
+            RULE_LEGACY_CURSORRULES,
+            a,
+            "Legacy `.cursorrules` file detected.",
+            "Migrate to `.cursor/rules/*.mdc` with `description`, `globs`, and `alwaysApply` frontmatter.",
+        );
+    }
+    if fname == ".windsurfrules" {
+        push_diag(
+            out,
+            DiagSeverity::Warning,
+            "RULE002-LEGACY-WINDSURFRULES",
+            a,
+            "Legacy `.windsurfrules` file detected.",
+            "Migrate to `.windsurf/rules/*.md`.",
+        );
+    }
+    if fname == "copilot-instructions.md" && !full_lower.contains("/.github/") {
+        push_diag(
+            out,
+            DiagSeverity::Error,
+            RULE_COPILOT_WRONG_DIR,
+            a,
+            "`copilot-instructions.md` is outside `.github/` and will be ignored by GitHub Copilot.",
+            "Move it to `.github/copilot-instructions.md`.",
+        );
+    }
+
+    if a.harness == AiHarness::Antigravity {
+        if let Some(fm) = &a.frontmatter {
+            if let Some(trig) = &fm.trigger {
+                if !matches!(
+                    trig.as_str(),
+                    "always_on" | "model_decision" | "glob" | "manual"
+                ) {
+                    push_diag(
+                        out,
+                        DiagSeverity::Error,
+                        "RULE004-INVALID-TRIGGER",
+                        a,
+                        format!("Invalid Antigravity rule trigger `{}`.", trig),
+                        "Use one of: `always_on`, `model_decision`, `glob`, or `manual`.",
+                    );
+                }
+            }
+        }
+    }
+
+    if a.tokens_est > 4000 {
+        push_diag(
+            out,
+            DiagSeverity::Warning,
+            "RULE005-CONTEXT-BLOAT",
+            a,
+            format!("Rule file is large (~{} tokens) and may cause context bloat.", a.tokens_est),
+            "Trim to concise, checkable directives or convert to on-demand skill.",
+        );
+    }
+}
+
+fn validate_plugin(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
+    let p = Path::new(&a.path);
+    if let Ok(text) = fs::read_to_string(p) {
+        if let Err(e) = serde_json::from_str::<Value>(&text) {
+            push_diag(
+                out,
+                DiagSeverity::Error,
+                "PLUG001-INVALID-JSON",
+                a,
+                format!("Invalid plugin manifest JSON: {}", e),
+                "Fix JSON syntax in plugin.json.",
+            );
+        }
+    }
+
+    // Native Antigravity plugin check: hooks/hooks.json should be at plugin root
+    if a.harness == AiHarness::Antigravity {
+        if let Some(plugin_dir) = p.parent() {
+            if plugin_dir.join("hooks").join("hooks.json").exists()
+                && !plugin_dir.join("hooks.json").exists()
+            {
+                push_diag(
+                    out,
+                    DiagSeverity::Error,
+                    RULE_PLUG_MISPLACED_HOOKS,
+                    a,
+                    "Native Antigravity plugin has `hooks/hooks.json` instead of root `hooks.json`.",
+                    "Move `hooks/hooks.json` directly to `<plugin_dir>/hooks.json`.",
+                );
+            }
+        }
+    }
+}
+
+fn validate_manifest(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
+    let fname = Path::new(&a.path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if fname != "skills.json" && fname != "plugins.json" {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(&a.path) else {
+        return;
+    };
+    let val: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            push_diag(
+                out,
+                DiagSeverity::Error,
+                "MAN001-INVALID-JSON",
+                a,
+                format!("Invalid JSON in {}: {}", fname, e),
+                "Fix JSON syntax.",
+            );
+            return;
+        }
+    };
+
+    if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
+        for entry in entries {
+            if let Some(inc) = entry.get("include_only").and_then(|v| v.as_array()) {
+                for item in inc.iter().filter_map(|v| v.as_str()) {
+                    if item.starts_with('/') || item.contains("..") {
+                        push_diag(
+                            out,
+                            DiagSeverity::Error,
+                            "MAN002-INVALID-INCLUDE-ONLY",
+                            a,
+                            format!("Invalid `include_only` entry `{}` (leading `/` or `..` is ignored).", item),
+                            "Use a literal item name or relative subpath without leading `/` or `..`.",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_hook(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
+    if a.path.to_lowercase().ends_with(".json") {
+        if let Ok(text) = fs::read_to_string(&a.path) {
+            if let Err(e) = serde_json::from_str::<Value>(&text) {
+                push_diag(
+                    out,
+                    DiagSeverity::Error,
+                    "HOOK001-INVALID-JSON",
+                    a,
+                    format!("Invalid hooks.json syntax: {}", e),
+                    "Fix JSON syntax in hooks.json.",
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::catalog::AiScope;
+    use tempfile::tempdir;
+
+    #[test]
+    fn detects_vscode_wrong_mcp_key() {
+        let dir = tempdir().unwrap();
+        let mcp_path = dir.path().join("mcp.json");
+        fs::write(&mcp_path, r#"{"mcpServers": {"test": {"command": "node"}}}"#).unwrap();
+        let artifact = AiArtifact {
+            path: mcp_path.to_string_lossy().into_owned(),
+            canonical_name: "mcp.json".into(),
+            harness: AiHarness::VsCode,
+            kind: AiArtifactKind::McpConfig,
+            scope: AiScope::Project,
+            project_root: None,
+            size_bytes: 50,
+            mtime: 0,
+            lines: 1,
+            tokens_est: 12,
+            blake3_hash: None,
+            is_symlink: false,
+            symlink_target: None,
+            enabled: None,
+            frontmatter: None,
+        };
+        let report = run_doctor(&[artifact]);
+        assert_eq!(report.errors, 1);
+        assert_eq!(report.diagnostics[0].rule_id, RULE_MCP_VSCODE_WRONG_KEY);
+    }
+}

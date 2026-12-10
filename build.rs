@@ -5,9 +5,12 @@ fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
-        res.set("ProductName", "Drive Analyzer");
-        res.set("FileDescription", "Drive Analyzer — Disk Space & Duplicate Cleaner");
-        res.set("OriginalFilename", "drive-analyzer.exe");
+        res.set("ProductName", "LLMs Drive Analyzer");
+        res.set(
+            "FileDescription",
+            "LLMs Drive Analyzer — Cross-platform AI Ecosystem, Config Doctor & Hardware Profiler",
+        );
+        res.set("OriginalFilename", "llms-drive-analyzer.exe");
         res.compile()
             .expect("failed to compile Windows icon resource");
     }
