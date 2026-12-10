@@ -1,9 +1,10 @@
-name: Release
+name: CI & Release
 
 on:
   push:
     branches:
-      - main
+      - "**"
+  pull_request:
 
 permissions:
   contents: write
@@ -12,11 +13,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
+  ci:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --verbose
+
+  release:
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Check Cargo version and existing release tag
         id: version
@@ -38,20 +61,10 @@ jobs:
       - name: Setup Rust toolchain
         if: steps.version.outputs.should_release == 'true'
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Cargo artifacts
         if: steps.version.outputs.should_release == 'true'
         uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy
-        if: steps.version.outputs.should_release == 'true'
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run tests
-        if: steps.version.outputs.should_release == 'true'
-        run: cargo test --verbose
 
       - name: Build release binary
         if: steps.version.outputs.should_release == 'true'
@@ -59,7 +72,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: steps.version.outputs.should_release == 'true'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
