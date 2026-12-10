@@ -1,0 +1,57 @@
+//! Cohesive AI Ecosystem domain: cross-platform discovery, config validation, and multi-harness drift.
+
+pub mod catalog;
+pub mod drift;
+pub mod validator;
+
+pub use catalog::AiScanReport;
+pub use drift::{compute_file_diff, sync_drift_file, MultiHarnessReport, OverlapKind};
+pub use validator::{DiagSeverity, DoctorReport};
+
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiAuditBundle {
+    pub scan: AiScanReport,
+    pub doctor: DoctorReport,
+    pub multi_harness: MultiHarnessReport,
+}
+
+pub fn run_audit(deep: bool, roots: &[PathBuf]) -> AiAuditBundle {
+    let scan = if deep {
+        catalog::scan_ai_deep(roots)
+    } else {
+        catalog::scan_ai_normal(roots)
+    };
+    let doctor = validator::run_doctor(&scan.artifacts);
+    let multi_harness = drift::analyze_multi_harness(&scan.artifacts);
+    AiAuditBundle {
+        scan,
+        doctor,
+        multi_harness,
+    }
+}
+
+pub fn default_antigravity_config_path() -> Result<PathBuf> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| anyhow!("Unable to resolve user home directory for Antigravity config.json"))?;
+    Ok(home.join(".gemini").join("config").join("config.json"))
+}
+
+pub fn toggle_plugin(
+    plugin_name: &str,
+    enabled: bool,
+    config_override: Option<PathBuf>,
+) -> Result<PathBuf> {
+    if plugin_name.trim().is_empty() {
+        return Err(anyhow!("plugin_name must not be empty"));
+    }
+    let cfg_path = match config_override {
+        Some(p) => p,
+        None => default_antigravity_config_path()?,
+    };
+    drift::toggle_antigravity_plugin(&cfg_path, plugin_name, enabled)?;
+    Ok(cfg_path)
+}
