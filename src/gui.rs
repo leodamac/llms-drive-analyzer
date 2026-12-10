@@ -1,11 +1,13 @@
-//! Focused cross-platform native desktop GUI for llms-drive-analyzer (eframe / egui).
+//! Focused cross-platform native desktop GUI for llms-drive-analyzer (eframe / egui)
+//! with OS theme awareness (System / Dark / Light), WCAG AA contrast palettes,
+//! accessibility font scaling, live scan progress, and self-updater modal.
 
 use crate::ai::{
     run_audit_with_progress, sync_drift_file, AiAuditBundle, AiScanProgress, DiagSeverity,
     OverlapKind,
 };
 use crate::hardware::{probe_hardware_and_capacity, HardwareReport};
-use crate::updater::{self, UpdateCheckOutcome};
+use crate::updater::{self, ReleaseInfo, UpdateCheckOutcome, UpdateInstallState};
 use anyhow::Result;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use parking_lot::Mutex;
@@ -14,15 +16,60 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-const ACCENT: Color32 = Color32::from_rgb(96, 165, 250);
-const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
-const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-const ROSE: Color32 = Color32::from_rgb(251, 113, 133);
-const PURPLE: Color32 = Color32::from_rgb(167, 139, 250);
-const CARD_BG: Color32 = Color32::from_rgb(19, 24, 34);
-const CARD_BG_2: Color32 = Color32::from_rgb(23, 29, 41);
-const BORDER: Color32 = Color32::from_rgb(36, 44, 60);
-const MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    accent: Color32,
+    green: Color32,
+    amber: Color32,
+    rose: Color32,
+    purple: Color32,
+    card_bg: Color32,
+    card_bg_2: Color32,
+    border: Color32,
+    muted: Color32,
+}
+
+impl Palette {
+    fn for_dark_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                accent: Color32::from_rgb(96, 165, 250),
+                green: Color32::from_rgb(52, 211, 153),
+                amber: Color32::from_rgb(251, 191, 36),
+                rose: Color32::from_rgb(251, 113, 133),
+                purple: Color32::from_rgb(167, 139, 250),
+                card_bg: Color32::from_rgb(19, 24, 34),
+                card_bg_2: Color32::from_rgb(23, 29, 41),
+                border: Color32::from_rgb(45, 55, 74),
+                muted: Color32::from_rgb(156, 172, 194),
+            }
+        } else {
+            // High-contrast WCAG AA Light palette
+            Self {
+                accent: Color32::from_rgb(29, 78, 216),
+                green: Color32::from_rgb(4, 120, 87),
+                amber: Color32::from_rgb(180, 83, 9),
+                rose: Color32::from_rgb(190, 18, 60),
+                purple: Color32::from_rgb(109, 40, 217),
+                card_bg: Color32::from_rgb(248, 250, 252),
+                card_bg_2: Color32::from_rgb(239, 246, 255),
+                border: Color32::from_rgb(203, 213, 225),
+                muted: Color32::from_rgb(71, 85, 105),
+            }
+        }
+    }
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()
+}
 
 fn open_in_file_manager(path: &str) {
     let target = Path::new(path).parent().unwrap_or_else(|| Path::new(path));
@@ -41,10 +88,13 @@ fn open_in_file_manager(path: &str) {
 }
 
 pub fn run_native_gui() -> Result<()> {
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("LLMs Drive Analyzer")
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([880.0, 560.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
 
     let options = eframe::NativeOptions {
         viewport,
@@ -55,11 +105,10 @@ pub fn run_native_gui() -> Result<()> {
         "LLMs Drive Analyzer",
         options,
         Box::new(|cc| {
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = Color32::from_rgb(13, 17, 23);
-            visuals.window_fill = Color32::from_rgb(20, 25, 35);
-            visuals.extreme_bg_color = Color32::from_rgb(9, 12, 17);
-            cc.egui_ctx.set_visuals(visuals);
+            cc.egui_ctx.all_styles_mut(|style| {
+                style.spacing.button_padding = egui::vec2(10.0, 6.0);
+                style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            });
             Ok(Box::new(LlmsAnalyzerApp::default()))
         }),
     )
@@ -74,7 +123,11 @@ struct LlmsAnalyzerApp {
     ready: Arc<Mutex<Option<AiAuditBundle>>>,
     hw_running: Arc<Mutex<bool>>,
     hw_ready: Arc<Mutex<Option<HardwareReport>>>,
-    update_msg: Arc<Mutex<Option<(String, bool)>>>,
+    update_check_out: Arc<Mutex<Option<std::result::Result<UpdateCheckOutcome, String>>>>,
+    available_update: Option<ReleaseInfo>,
+    update_install: Arc<Mutex<UpdateInstallState>>,
+    theme_mode: ThemeMode,
+    ui_scale: f32,
     subtab: usize,
     filter: String,
     banner: Option<(String, bool)>,
@@ -91,7 +144,11 @@ impl Default for LlmsAnalyzerApp {
             ready: Arc::new(Mutex::new(None)),
             hw_running: Arc::new(Mutex::new(false)),
             hw_ready: Arc::new(Mutex::new(None)),
-            update_msg: Arc::new(Mutex::new(None)),
+            update_check_out: Arc::new(Mutex::new(None)),
+            available_update: None,
+            update_install: Arc::new(Mutex::new(UpdateInstallState::default())),
+            theme_mode: ThemeMode::System,
+            ui_scale: 1.0,
             subtab: 0,
             filter: String::new(),
             banner: None,
@@ -119,37 +176,32 @@ impl LlmsAnalyzerApp {
     }
 
     fn start_update_check(&self) {
-        let slot = Arc::clone(&self.update_msg);
+        let slot = Arc::clone(&self.update_check_out);
         std::thread::spawn(move || {
-            let msg = match updater::check_for_update() {
-                Ok(UpdateCheckOutcome::UpdateAvailable(info)) => (
-                    format!(
-                        "Update available: v{} -> v{} ({})",
-                        updater::CURRENT_VERSION,
-                        info.version,
-                        info.html_url
-                    ),
-                    false,
-                ),
-                Ok(UpdateCheckOutcome::UpToDate { latest_version }) => (
-                    format!("Up to date (v{})", latest_version),
-                    false,
-                ),
-                Err(e) => (format!("Update check failed: {}", e), true),
-            };
-            *slot.lock() = Some(msg);
+            let res = updater::check_for_update().map_err(|e| e.to_string());
+            *slot.lock() = Some(res);
         });
     }
 
-    fn poll_scan(&mut self) {
+    fn poll_background(&mut self) {
         if let Some(bundle) = self.ready.lock().take() {
             self.bundle = Some(bundle);
         }
         if let Some(hw) = self.hw_ready.lock().take() {
             self.hardware = Some(hw);
         }
-        if let Some(upd) = self.update_msg.lock().take() {
-            self.banner = Some(upd);
+        if let Some(res) = self.update_check_out.lock().take() {
+            match res {
+                Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                    self.available_update = Some(info);
+                }
+                Ok(UpdateCheckOutcome::UpToDate { latest_version }) => {
+                    self.banner = Some((format!("Up to date (v{})", latest_version), false));
+                }
+                Err(e) => {
+                    self.banner = Some((format!("Update check failed: {}", e), true));
+                }
+            }
         }
     }
 
@@ -169,33 +221,51 @@ impl LlmsAnalyzerApp {
             *flag.lock() = false;
         });
     }
+
+    fn apply_theme_and_scale(&self, ctx: &egui::Context) -> Palette {
+        ctx.set_zoom_factor(self.ui_scale);
+        match self.theme_mode {
+            ThemeMode::System => ctx.set_theme(egui::ThemePreference::System),
+            ThemeMode::Dark => ctx.set_theme(egui::ThemePreference::Dark),
+            ThemeMode::Light => ctx.set_theme(egui::ThemePreference::Light),
+        }
+        let is_dark = ctx.theme() == egui::Theme::Dark;
+        Palette::for_dark_mode(is_dark)
+    }
 }
 
 impl eframe::App for LlmsAnalyzerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_scan();
+        self.poll_background();
+        let pal = self.apply_theme_and_scale(ui.ctx());
+
         let is_scanning = *self.scanning.lock();
         let is_hw_running = *self.hw_running.lock();
-        if is_scanning || is_hw_running {
+        let inst_ready = self.update_install.lock().ready_to_exit;
+        if inst_ready {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if is_scanning || is_hw_running || self.update_install.lock().running {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some((msg, is_err)) = &self.banner {
-                let color = if *is_err { ROSE } else { GREEN };
+                let color = if *is_err { pal.rose } else { pal.green };
                 ui.label(RichText::new(msg).color(color).strong());
                 ui.add_space(6.0);
             }
 
             egui::Frame::new()
-                .fill(CARD_BG)
-                .stroke(Stroke::new(1.0, BORDER))
+                .fill(pal.card_bg)
+                .stroke(Stroke::new(1.0, pal.border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("LLMs Drive Analyzer").strong().size(18.0));
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
                         if ui
                             .add_enabled(!is_scanning, egui::Button::new("Scan AI (Normal)"))
                             .clicked()
@@ -211,7 +281,36 @@ impl eframe::App for LlmsAnalyzerApp {
                         if ui.button("Check Update").clicked() {
                             self.start_update_check();
                         }
-                        if is_scanning {
+
+                        ui.add_space(12.0);
+                        // Accessibility & OS Appearance controls
+                        egui::ComboBox::from_id_salt("theme_selector")
+                            .selected_text(match self.theme_mode {
+                                ThemeMode::System => "Theme: OS",
+                                ThemeMode::Dark => "Theme: Dark",
+                                ThemeMode::Light => "Theme: Light",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.theme_mode, ThemeMode::System, "OS System");
+                                ui.selectable_value(&mut self.theme_mode, ThemeMode::Dark, "Dark");
+                                ui.selectable_value(&mut self.theme_mode, ThemeMode::Light, "Light");
+                            });
+                        if ui.small_button("A-").clicked() {
+                            self.ui_scale = (self.ui_scale - 0.1).clamp(0.85, 1.5);
+                        }
+                        ui.label(
+                            RichText::new(format!("{}%", (self.ui_scale * 100.0).round() as i32))
+                                .small()
+                                .color(pal.muted),
+                        );
+                        if ui.small_button("A+").clicked() {
+                            self.ui_scale = (self.ui_scale + 0.1).clamp(0.85, 1.5);
+                        }
+                    });
+
+                    if is_scanning {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
                             ui.spinner();
                             let phase = self.scan_progress.phase.lock().clone();
                             let dirs = self.scan_progress.scanned_dirs.load(Ordering::Relaxed);
@@ -223,10 +322,11 @@ impl eframe::App for LlmsAnalyzerApp {
                                     "[{}] {} dirs | {} files | {} artifacts | {:.1}s",
                                     phase, dirs, files, arts, secs
                                 ))
-                                .color(ACCENT),
+                                .color(pal.accent)
+                                .strong(),
                             );
-                        }
-                    });
+                        });
+                    }
 
                     if let Some(bundle) = &self.bundle {
                         let rep = &bundle.scan;
@@ -236,14 +336,14 @@ impl eframe::App for LlmsAnalyzerApp {
                                 "Mode: {} | Artifacts: {} | Est. Tokens: {} | Time: {:.2}s",
                                 rep.mode, rep.total_artifacts, rep.total_tokens_est, rep.scan_seconds
                             ))
-                            .color(MUTED),
+                            .color(pal.muted),
                         );
 
                         if rep.offer_deep_scan && !is_scanning {
                             ui.add_space(8.0);
                             egui::Frame::new()
-                                .fill(CARD_BG_2)
-                                .stroke(Stroke::new(1.0, ACCENT))
+                                .fill(pal.card_bg_2)
+                                .stroke(Stroke::new(1.0, pal.accent))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(egui::Margin::same(8))
                                 .show(ui, |ui| {
@@ -252,7 +352,7 @@ impl eframe::App for LlmsAnalyzerApp {
                                             RichText::new(
                                                 "Normal scan complete. Search non-standard locations across all drives?",
                                             )
-                                            .color(ACCENT),
+                                            .color(pal.accent),
                                         );
                                         if ui.button("Run Deep Scan Now").clicked() {
                                             self.start_scan(true);
@@ -302,10 +402,10 @@ impl eframe::App for LlmsAnalyzerApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| match self.subtab {
-                    0 => render_artifacts(ui, self.bundle.as_ref(), &q),
-                    1 => render_doctor(ui, self.bundle.as_ref(), &q),
+                    0 => render_artifacts(ui, self.bundle.as_ref(), &q, pal),
+                    1 => render_doctor(ui, self.bundle.as_ref(), &q, pal),
                     2 => {
-                        if let Some((src, dst)) = render_drift(ui, self.bundle.as_ref(), &q) {
+                        if let Some((src, dst)) = render_drift(ui, self.bundle.as_ref(), &q, pal) {
                             match sync_drift_file(Path::new(&src), Path::new(&dst)) {
                                 Ok(()) => {
                                     self.banner = Some((format!("Synced {} -> {}", src, dst), false));
@@ -330,20 +430,63 @@ impl eframe::App for LlmsAnalyzerApp {
                             }
                             if is_hw_running {
                                 ui.spinner();
-                                ui.label(RichText::new("Benchmarking hardware...").color(ACCENT));
+                                ui.label(RichText::new("Benchmarking hardware...").color(pal.accent));
                             }
                         });
                         ui.add_space(8.0);
-                        render_hardware(ui, self.hardware.as_ref());
+                        render_hardware(ui, self.hardware.as_ref(), pal);
                     }
                 });
         });
+
+        // Self-Update Modal
+        if let Some(rel) = self.available_update.clone() {
+            let mut close_modal = false;
+            egui::Window::new(format!("Update Available: v{}", rel.version))
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!(
+                        "Current: v{} -> Latest: v{}",
+                        updater::CURRENT_VERSION,
+                        rel.version
+                    ));
+                    if !rel.body.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&rel.body).small().color(pal.muted));
+                    }
+                    ui.add_space(10.0);
+                    let st = self.update_install.lock().clone();
+                    if st.running {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("[{}] {}", st.stage, st.message));
+                        });
+                    } else if let Some(err) = st.error {
+                        ui.label(RichText::new(err).color(pal.rose));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!st.running, egui::Button::new("Install & Restart"))
+                            .clicked()
+                        {
+                            updater::install_update_bg(rel.clone(), Arc::clone(&self.update_install));
+                        }
+                        if ui.button("Close").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+            if close_modal {
+                self.available_update = None;
+            }
+        }
     }
 }
 
-fn render_artifacts(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str) {
+fn render_artifacts(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, pal: Palette) {
     let Some(bundle) = bundle else {
-        ui.label(RichText::new("Click 'Scan AI (Normal)' or 'Deep Scan (All Drives)' to start.").color(MUTED));
+        ui.label(RichText::new("Click 'Scan AI (Normal)' or 'Deep Scan (All Drives)' to start.").color(pal.muted));
         return;
     };
     for a in &bundle.scan.artifacts {
@@ -356,37 +499,37 @@ fn render_artifacts(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str) 
             continue;
         }
         egui::Frame::new()
-            .fill(CARD_BG)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&a.canonical_name).strong());
-                    ui.label(RichText::new(a.harness.as_str()).color(ACCENT).small());
-                    ui.label(RichText::new(a.kind.as_str()).color(PURPLE).small());
-                    ui.label(RichText::new(a.scope.as_str()).color(GREEN).small());
+                    ui.label(RichText::new(a.harness.as_str()).color(pal.accent).small());
+                    ui.label(RichText::new(a.kind.as_str()).color(pal.purple).small());
+                    ui.label(RichText::new(a.scope.as_str()).color(pal.green).small());
                     if a.is_symlink {
-                        ui.label(RichText::new("[SYMLINK]").color(AMBER).small());
+                        ui.label(RichText::new("[SYMLINK]").color(pal.amber).small());
                     }
-                    ui.label(RichText::new(format!("~{} tok", a.tokens_est)).color(MUTED).small());
+                    ui.label(RichText::new(format!("~{} tok", a.tokens_est)).color(pal.muted).small());
                     if ui.small_button("Open").clicked() {
                         open_in_file_manager(&a.path);
                     }
                 });
-                ui.label(RichText::new(&a.path).monospace().small().color(MUTED));
+                ui.label(RichText::new(&a.path).monospace().small().color(pal.muted));
             });
         ui.add_space(4.0);
     }
 }
 
-fn render_doctor(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str) {
+fn render_doctor(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, pal: Palette) {
     let Some(bundle) = bundle else {
-        ui.label(RichText::new("Run a scan first to view Config Doctor diagnostics.").color(MUTED));
+        ui.label(RichText::new("Run a scan first to view Config Doctor diagnostics.").color(pal.muted));
         return;
     };
     if bundle.doctor.diagnostics.is_empty() {
-        ui.label(RichText::new("No configuration issues detected.").color(GREEN));
+        ui.label(RichText::new("No configuration issues detected.").color(pal.green));
         return;
     }
     for d in &bundle.doctor.diagnostics {
@@ -398,36 +541,41 @@ fn render_doctor(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str) {
             continue;
         }
         let sev_color = match d.severity {
-            DiagSeverity::Error => ROSE,
-            DiagSeverity::Warning => AMBER,
-            DiagSeverity::Info => ACCENT,
+            DiagSeverity::Error => pal.rose,
+            DiagSeverity::Warning => pal.amber,
+            DiagSeverity::Info => pal.accent,
         };
         egui::Frame::new()
-            .fill(CARD_BG)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(d.severity.as_str()).color(sev_color).strong());
                     ui.label(RichText::new(&d.rule_id).monospace().small());
-                    ui.label(RichText::new(&d.harness).color(MUTED).small());
+                    ui.label(RichText::new(&d.harness).color(pal.muted).small());
                 });
                 ui.label(&d.message);
-                ui.label(RichText::new(format!("Fix: {}", d.suggested_fix)).color(GREEN).small());
-                ui.label(RichText::new(&d.path).monospace().small().color(MUTED));
+                ui.label(RichText::new(format!("Fix: {}", d.suggested_fix)).color(pal.green).small());
+                ui.label(RichText::new(&d.path).monospace().small().color(pal.muted));
             });
         ui.add_space(4.0);
     }
 }
 
-fn render_drift(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str) -> Option<(String, String)> {
+fn render_drift(
+    ui: &mut egui::Ui,
+    bundle: Option<&AiAuditBundle>,
+    q: &str,
+    pal: Palette,
+) -> Option<(String, String)> {
     let Some(bundle) = bundle else {
-        ui.label(RichText::new("Run a scan first to view Multi-Harness & Drift analysis.").color(MUTED));
+        ui.label(RichText::new("Run a scan first to view Multi-Harness & Drift analysis.").color(pal.muted));
         return None;
     };
     if bundle.multi_harness.groups.is_empty() {
-        ui.label(RichText::new("No multi-harness overlaps or drift detected.").color(GREEN));
+        ui.label(RichText::new("No multi-harness overlaps or drift detected.").color(pal.green));
         return None;
     }
     let mut sync_req = None;
@@ -439,26 +587,26 @@ fn render_drift(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str) -> O
             continue;
         }
         let badge_color = match g.overlap_kind {
-            OverlapKind::DriftedMultiHarness => ROSE,
-            OverlapKind::PrecedenceShadow => AMBER,
-            OverlapKind::MirroredMultiHarness => ACCENT,
-            OverlapKind::MultiProjectCopy => PURPLE,
-            OverlapKind::SymlinkedMultiHarness => GREEN,
+            OverlapKind::DriftedMultiHarness => pal.rose,
+            OverlapKind::PrecedenceShadow => pal.amber,
+            OverlapKind::MirroredMultiHarness => pal.accent,
+            OverlapKind::MultiProjectCopy => pal.purple,
+            OverlapKind::SymlinkedMultiHarness => pal.green,
         };
         egui::Frame::new()
-            .fill(CARD_BG)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&g.canonical_name).strong());
                     ui.label(RichText::new(g.overlap_kind.as_str()).color(badge_color).small());
-                    ui.label(RichText::new(g.harnesses.join(", ")).color(MUTED).small());
+                    ui.label(RichText::new(g.harnesses.join(", ")).color(pal.muted).small());
                 });
                 ui.label(&g.recommendation);
                 for p in &g.paths {
-                    ui.label(RichText::new(p).monospace().small().color(MUTED));
+                    ui.label(RichText::new(p).monospace().small().color(pal.muted));
                 }
                 if g.overlap_kind == OverlapKind::DriftedMultiHarness && g.paths.len() >= 2 {
                     if ui.small_button("Sync Newest -> Oldest").clicked() {
@@ -468,9 +616,9 @@ fn render_drift(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str) -> O
                         ui.collapsing("Show git diff", |ui| {
                             for dl in &g.diff_lines {
                                 let color = match dl.tag.as_str() {
-                                    "+" => GREEN,
-                                    "-" => ROSE,
-                                    _ => MUTED,
+                                    "+" => pal.green,
+                                    "-" => pal.rose,
+                                    _ => pal.muted,
                                 };
                                 ui.label(
                                     RichText::new(format!("{}{}", dl.tag, dl.text.trim_end_matches('\n')))
@@ -488,18 +636,18 @@ fn render_drift(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str) -> O
     sync_req
 }
 
-fn render_hardware(ui: &mut egui::Ui, hw: Option<&HardwareReport>) {
+fn render_hardware(ui: &mut egui::Ui, hw: Option<&HardwareReport>, pal: Palette) {
     let Some(hw) = hw else {
         ui.label(
             RichText::new("Click 'Run Hardware Profile & Benchmark' to measure CPU, RAM, GPU/VRAM, live local runtimes, and LLM parameter capacity.")
-                .color(MUTED),
+                .color(pal.muted),
         );
         return;
     };
 
     egui::Frame::new()
-        .fill(CARD_BG)
-        .stroke(Stroke::new(1.0, BORDER))
+        .fill(pal.card_bg)
+        .stroke(Stroke::new(1.0, pal.border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
@@ -509,7 +657,7 @@ fn render_hardware(ui: &mut egui::Ui, hw: Option<&HardwareReport>) {
                     "Threads: {} | RAM: {:.1} / {:.1} GB available",
                     hw.logical_cores, hw.ram_available_gb, hw.ram_total_gb
                 ))
-                .color(MUTED),
+                .color(pal.muted),
             );
             ui.label(
                 RichText::new(format!(
@@ -526,7 +674,7 @@ fn render_hardware(ui: &mut egui::Ui, hw: Option<&HardwareReport>) {
                         .map(|v| format!("{:.0}", v))
                         .unwrap_or_else(|| "N/A".to_string())
                 ))
-                .color(ACCENT),
+                .color(pal.accent),
             );
             for g in &hw.gpus {
                 let vram = g
@@ -535,7 +683,7 @@ fn render_hardware(ui: &mut egui::Ui, hw: Option<&HardwareReport>) {
                     .unwrap_or_else(|| "Unknown".to_string());
                 ui.label(
                     RichText::new(format!("GPU: {} | VRAM: {} ({})", g.name, vram, g.source))
-                        .color(GREEN),
+                        .color(pal.green),
                 );
             }
         });
@@ -544,7 +692,7 @@ fn render_hardware(ui: &mut egui::Ui, hw: Option<&HardwareReport>) {
     ui.label(RichText::new("Live Local LLM Runtimes").strong());
     ui.horizontal_wrapped(|ui| {
         for r in &hw.live_runtimes {
-            let color = if r.running { GREEN } else { MUTED };
+            let color = if r.running { pal.green } else { pal.muted };
             let status = if r.running { "ON" } else { "OFF" };
             ui.label(RichText::new(format!("[{}] {}:{}", status, r.name, r.port)).color(color).small());
         }
@@ -554,10 +702,10 @@ fn render_hardware(ui: &mut egui::Ui, hw: Option<&HardwareReport>) {
     ui.label(RichText::new("Estimated Local Model Capacity (@ 8k context, Q4_K_M / Q6_K / Q8_0)").strong());
     for c in &hw.capacity_matrix {
         let color = match c.fit.as_str() {
-            "GPU Full" => GREEN,
-            "Hybrid GPU+RAM" => ACCENT,
-            "CPU/RAM Only" => AMBER,
-            _ => ROSE,
+            "GPU Full" => pal.green,
+            "Hybrid GPU+RAM" => pal.accent,
+            "CPU/RAM Only" => pal.amber,
+            _ => pal.rose,
         };
         let speed = c
             .est_cpu_tok_s
