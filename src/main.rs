@@ -4,6 +4,7 @@
 mod ai;
 mod gui;
 mod hardware;
+mod logger;
 mod mcp;
 mod server;
 mod updater;
@@ -85,6 +86,10 @@ fn attach_parent_console_if_cli() {
 fn main() -> Result<()> {
     #[cfg(windows)]
     attach_parent_console_if_cli();
+
+    if let Some(local) = dirs::data_local_dir() {
+        logger::init(&local.join("llms-drive-analyzer"));
+    }
 
     let cli = Cli::parse();
     match cli.command.unwrap_or(Commands::Gui) {

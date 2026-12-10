@@ -343,7 +343,7 @@ fn set_install_progress(state: &Arc<Mutex<UpdateInstallState>>, stage: &str, mes
 }
 
 fn set_install_error(state: &Arc<Mutex<UpdateInstallState>>, err: &str) {
-    eprintln!("[updater] Update install failed: {}", err);
+    crate::logger::error(&format!("Update install failed: {}", err));
     let mut st = state.lock();
     st.running = false;
     st.stage = "error".to_string();
