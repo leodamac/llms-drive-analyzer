@@ -1,108 +1,75 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! CLI & GUI entrypoint for drive-analyzer.
+//! CLI & GUI entrypoint for llms-drive-analyzer.
 
-mod analyzer;
-mod cleaner;
-mod duplicates;
+mod ai;
 mod gui;
-mod llm;
-mod logger;
+mod hardware;
 mod mcp;
-mod model;
-mod platform;
-mod proposals;
-mod scanner;
 mod server;
-mod updater;
 
-use analyzer::{
-    build_snapshot_and_index, fmt_bytes, load_snapshot, render_markdown_report,
-    save_snapshot_and_index, seed_default_proposals,
-};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use proposals::merge_heuristic_proposals;
-use scanner::scan_roots;
 use std::path::PathBuf;
-
-fn default_data_dir() -> PathBuf {
-    let cwd_data = PathBuf::from("data");
-    if cwd_data.is_dir() {
-        return cwd_data;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let exe_data = parent.join("data");
-            if exe_data.is_dir() {
-                return exe_data;
-            }
-        }
-    }
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local_app).join("drive-analyzer");
-    }
-    cwd_data
-}
 
 #[derive(Parser)]
 #[command(
-    name = "drive-analyzer",
+    name = "llms-drive-analyzer",
     version,
-    about = "Fast Rust Windows disk space & BLAKE3 duplicate analyzer with native desktop UI, optional Web UI, and MCP server"
+    about = "Cross-platform AI ecosystem, LLM runtime, MCP, skill, rule & plugin analyzer, doctor, and drift diff tool"
 )]
 struct Cli {
-    /// Data directory for snapshot.json, folder_index.json, and proposals.json
-    #[arg(long, global = true)]
-    data_dir: Option<PathBuf>,
-
     #[command(subcommand)]
     command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Scan drives/folders read-only, compute 3-stage BLAKE3 duplicates, and save snapshot + proposals
+    /// Scan AI harnesses, local LLM runtimes/routers, skills, rules, plugins, hooks, MCPs, and models
     Scan {
-        #[arg(required = true)]
-        roots: Vec<String>,
-        #[arg(long, default_value_t = 1.0)]
-        min_dup_mb: f64,
-        #[arg(long, default_value_t = 8)]
-        workers: usize,
-        #[arg(long, default_value_t = 6)]
-        hash_workers: usize,
+        /// Run deep scan across all available drives/volumes for non-standard installations
+        #[arg(long, default_value_t = false)]
+        deep: bool,
+        /// Extra project directories to include
+        #[arg(long)]
+        roots: Vec<PathBuf>,
     },
-    /// Print summary & regenerate Markdown report from saved snapshot.json (no disk reads)
-    Analyze,
-    /// Launch the native Windows desktop GUI (default when no subcommand is given)
-    Ui,
-    /// Launch the native Windows desktop GUI
+    /// Run Config Doctor / Spec Linter across discovered AI configs
+    Doctor {
+        #[arg(long, default_value_t = false)]
+        deep: bool,
+        #[arg(long)]
+        roots: Vec<PathBuf>,
+    },
+    /// Show a git-style unified diff between two drifted AI files
+    Diff { path_a: String, path_b: String },
+    /// Enable or disable an Antigravity plugin in config.json
+    TogglePlugin {
+        plugin_name: String,
+        #[arg(long)]
+        enabled: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Profile local CPU, RAM, GPU/VRAM, live LLM runtimes, micro-benchmark, and max parameter capacity
+    Hardware,
+    /// Launch the native desktop GUI (default)
     Gui,
-    /// Start the optional standalone browser HTTP Web UI server
+    /// Start the embedded HTTP API & Web UI server
     Web {
         #[arg(long, default_value_t = 7842)]
         port: u16,
-        #[arg(long)]
-        ui_html: Option<PathBuf>,
     },
-    /// Run the MCP stdio server (for Antigravity, Claude Desktop, Cursor, etc.)
-    Mcp {
-        #[arg(long)]
-        ui_html: Option<PathBuf>,
-    },
-    /// Check GitHub Releases for a newer version of drive-analyzer
-    CheckUpdate,
+    /// Run the MCP stdio server
+    Mcp,
 }
 
 #[cfg(windows)]
 fn attach_parent_console_if_cli() {
     const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
-
     #[link(name = "kernel32")]
     extern "system" {
         fn AttachConsole(dwProcessId: u32) -> i32;
     }
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "mcp") {
         return;
@@ -117,322 +84,269 @@ fn main() -> Result<()> {
     attach_parent_console_if_cli();
 
     let cli = Cli::parse();
-    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
-    logger::init(&data_dir);
-
-    if let Err(err) = run_cli(cli, data_dir) {
-        logger::error(&format!("Application error: {:#}", err));
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn run_cli(cli: Cli, data_dir: PathBuf) -> Result<()> {
-
     match cli.command.unwrap_or(Commands::Gui) {
-        Commands::Scan {
-            roots,
-            min_dup_mb,
-            workers,
-            hash_workers,
+        Commands::Scan { deep, roots } => {
+            let bundle = ai::run_audit(deep, &roots);
+            println!(
+                "[scan] Mode: {} | Artifacts: {} | Est. Tokens: {} | Time: {:.2}s",
+                bundle.scan.mode,
+                bundle.scan.total_artifacts,
+                bundle.scan.total_tokens_est,
+                bundle.scan.scan_seconds
+            );
+            println!("  By Harness: {:?}", bundle.scan.by_harness);
+            println!("  By Kind:    {:?}", bundle.scan.by_kind);
+            println!(
+                "  Doctor:     {} errors, {} warnings, {} infos",
+                bundle.doctor.errors, bundle.doctor.warnings, bundle.doctor.infos
+            );
+            println!(
+                "  Multi-Harness Overlaps: {} groups ({} drifted, {} mirrored, {} shadowed, {} symlinked)",
+                bundle.multi_harness.total_groups,
+                bundle.multi_harness.drifted_count,
+                bundle.multi_harness.mirrored_count,
+                bundle.multi_harness.shadow_count,
+                bundle.multi_harness.symlinked_count
+            );
+            if bundle.scan.offer_deep_scan {
+                println!(
+                    "\n[tip] Normal scan finished. Re-run with `scan --deep` to search non-standard locations across all drives."
+                );
+            }
+        }
+        Commands::Doctor { deep, roots } => {
+            let bundle = ai::run_audit(deep, &roots);
+            println!(
+                "[doctor] {} errors, {} warnings, {} infos ({} artifacts checked)",
+                bundle.doctor.errors,
+                bundle.doctor.warnings,
+                bundle.doctor.infos,
+                bundle.scan.total_artifacts
+            );
+            for d in &bundle.doctor.diagnostics {
+                println!(
+                    "  [{}] {} ({}) {}\n    -> {}\n    Fix: {}",
+                    d.severity.as_str(),
+                    d.rule_id,
+                    d.harness,
+                    d.path,
+                    d.message,
+                    d.suggested_fix
+                );
+            }
+        }
+        Commands::Diff { path_a, path_b } => {
+            let (unified, _) = ai::compute_file_diff(&path_a, &path_b)?;
+            println!("{}", unified);
+        }
+        Commands::TogglePlugin {
+            plugin_name,
+            enabled,
+            config,
         } => {
+            let cfg_path = ai::toggle_plugin(&plugin_name, enabled, config)?;
             println!(
-                "[scan] Scanning {:?} (workers={}, hash_workers={}) ...",
-                roots, workers, hash_workers
+                "[toggle-plugin] Set `{}` enabled={} in {}",
+                plugin_name,
+                enabled,
+                cfg_path.display()
             );
-            let scan_out = scan_roots(&roots, workers);
-            for d in &scan_out.drives {
+        }
+        Commands::Hardware => {
+            let hw = hardware::probe_hardware_and_capacity();
+            println!(
+                "[hardware] {} ({}) | CPU: {} ({} threads) | RAM: {:.1}/{:.1} GB avail",
+                hw.os, hw.arch, hw.cpu_brand, hw.logical_cores, hw.ram_available_gb, hw.ram_total_gb
+            );
+            for g in &hw.gpus {
                 println!(
-                    "  -> {}: {} files, {} scanned (OS used: {}, free: {}), skipped errors: {}, time: {:.2}s",
-                    d.drive_label,
-                    d.scanned_files,
-                    fmt_bytes(d.scanned_bytes),
-                    fmt_bytes(d.used_bytes),
-                    fmt_bytes(d.free_bytes),
-                    d.skipped_errors,
-                    d.scan_seconds
+                    "  GPU: {} | VRAM: {:?} MB (source: {})",
+                    g.name, g.vram_total_mb, g.source
                 );
             }
-
-            let min_bytes = (min_dup_mb * 1024.0 * 1024.0) as u64;
             println!(
-                "[analyze] Computing 3-stage BLAKE3 duplicates >= {} and building folder index ...",
-                fmt_bytes(min_bytes)
+                "  Benchmark ({}ms): RAM {:.1} GB/s | CPU {:.1} GFLOPS | Disk Cold {:?} MB/s | Disk Cached {:?} MB/s",
+                hw.benchmark.benchmark_ms,
+                hw.benchmark.ram_bandwidth_gb_s,
+                hw.benchmark.cpu_fp32_gflops,
+                hw.benchmark.disk_cold_read_mb_s.map(|v| v.round()),
+                hw.benchmark.disk_cached_read_mb_s.map(|v| v.round())
             );
-            let (snap, idx) = build_snapshot_and_index(&scan_out, min_bytes, hash_workers);
-            let heur = seed_default_proposals(&snap);
-            save_snapshot_and_index(&data_dir, &snap, &idx)?;
-            let merged = merge_heuristic_proposals(&data_dir, heur)?;
-
-            println!(
-                "  -> BLAKE3 hash time: {:.2}s | candidates: {} -> survivors: {} -> exact dup groups: {}",
-                snap.duplicates.summary.hash_seconds,
-                snap.duplicates.summary.candidate_files,
-                snap.duplicates.summary.partial_survivors,
-                snap.duplicates.summary.exact_dup_groups
-            );
-            println!("  -> Safe reclaimable:      {}", fmt_bytes(snap.summary.safe_reclaimable_bytes));
-            println!("  -> Cross-drive user dups: {}", fmt_bytes(snap.summary.cross_drive_user_dup_bytes));
-            println!("  -> Same-drive user dups:  {}", fmt_bytes(snap.summary.same_drive_user_dup_bytes));
-            println!("  -> Heavy dev builds:      {}", fmt_bytes(snap.summary.dev_build_bytes));
-            println!("  -> Seeded proposals:      {} (saved in {})", merged.len(), data_dir.display());
-        }
-        Commands::Analyze => {
-            let Some(snap) = load_snapshot(&data_dir) else {
-                anyhow::bail!("No snapshot.json found in {}", data_dir.display());
-            };
-            let md = render_markdown_report(&snap);
-            std::fs::write(data_dir.join("report.md"), &md)?;
-            println!("{}", md);
-        }
-        Commands::Ui | Commands::Gui => {
-            gui::run_native_gui(data_dir)?;
-        }
-        Commands::Web { port, ui_html } => {
-            server::run_server(data_dir, port, ui_html)?;
-        }
-        Commands::Mcp { ui_html } => {
-            mcp::run_mcp_stdio(data_dir, ui_html)?;
-        }
-        Commands::CheckUpdate => match updater::check_for_update()? {
-            updater::UpdateCheckOutcome::UpdateAvailable(info) => {
+            let live: Vec<String> = hw
+                .live_runtimes
+                .iter()
+                .filter(|r| r.running)
+                .map(|r| format!("{}:{}", r.name, r.port))
+                .collect();
+            println!("  Live Local Runtimes: {:?}", live);
+            println!("  Capacity Matrix (Q4_K_M @ 8k ctx):");
+            for c in hw.capacity_matrix.iter().filter(|c| c.quant == "Q4_K_M") {
                 println!(
-                    "Update available: v{} -> v{} ({})\nRelease URL: {}",
-                    updater::CURRENT_VERSION,
-                    info.version,
-                    info.name,
-                    info.html_url
+                    "    {:>5.0}B {} -> {:.1} GB | {:<14} | est CPU: {:?} tok/s",
+                    c.params_b, c.quant, c.est_total_gb_8k_ctx, c.fit, c.est_cpu_tok_s
                 );
             }
-            updater::UpdateCheckOutcome::UpToDate { latest_version } => {
-                println!(
-                    "Up to date: current v{}, latest GitHub release v{}",
-                    updater::CURRENT_VERSION,
-                    latest_version
-                );
-            }
-        },
+        }
+        Commands::Gui => gui::run_native_gui()?,
+        Commands::Web { port } => server::run_server(port)?,
+        Commands::Mcp => mcp::run_mcp_stdio()?,
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+mod integration_tests {
     use super::*;
-    use crate::cleaner::{permanent_delete, validate_path_safe};
-    use crate::mcp::handle_json_rpc_line;
-    use crate::model::ScanProgress;
-    use crate::platform::{classify_scope, is_cloud_only, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS};
-    use crate::proposals::{add_proposal, generate_cleanup_script, load_proposals, update_status};
+    use crate::ai::drift::OverlapKind;
+    use crate::ai::validator::{
+        RULE_LEGACY_CURSORRULES, RULE_MCP_VSCODE_WRONG_KEY, RULE_SKILL_MISSING_FM,
+    };
     use serde_json::Value;
     use std::fs;
     use tempfile::TempDir;
 
-    #[test]
-    fn test_scope_and_cloud_attributes() {
-        assert_eq!(classify_scope(r"C:\Windows\System32\kernel32.dll"), "os_system");
-        assert_eq!(classify_scope(r"D:\$RECYCLE.BIN\file.bin"), "os_system");
-        assert_eq!(classify_scope(r"C:\Program Files\Git\git.exe"), "app_or_pkg");
-        assert_eq!(classify_scope(r"D:\Proj\app\node_modules\x\a.js"), "app_or_pkg");
-        assert_eq!(classify_scope(r"D:\Documents\file.pdf"), "user_data");
-
-        assert!(is_cloud_only(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS));
-        assert!(!is_cloud_only(0x20));
+    /// Single Source of Truth test fixture creating a realistic multi-harness workspace.
+    struct TestWorkspace {
+        dir: TempDir,
+        drifted_a: PathBuf,
+        drifted_b: PathBuf,
     }
 
-    #[test]
-    fn test_scan_progress_lifecycle() {
-        let p = ScanProgress::new();
-        assert!(p.try_start(2, 1_000_000));
-        assert!(!p.try_start(2, 1_000_000)); // cannot double-start
+    impl TestWorkspace {
+        fn build() -> Self {
+            let dir = TempDir::new().expect("create tempdir");
+            let root = dir.path();
 
-        p.set_drive(1, r"C:\");
-        p.add_scanned(500, 500_000);
-        let s1 = p.snapshot();
-        assert!(s1.running);
-        assert_eq!(s1.phase, "scanning");
-        assert!(s1.percent > 0.0 && s1.percent <= 25.0);
+            // Mark as git project root
+            fs::create_dir_all(root.join(".git")).unwrap();
 
-        p.start_partial_hash(100);
-        p.inc_partial_hash(50);
-        let s2 = p.snapshot();
-        assert_eq!(s2.phase, "hashing_partial");
-        assert!(s2.percent >= 25.0 && s2.percent <= 40.0);
+            // 1. Drifted skill across two harnesses (.agents vs .claude)
+            let skill_a_dir = root.join(".agents").join("skills").join("deploy-kit");
+            let skill_b_dir = root.join(".claude").join("skills").join("deploy-kit");
+            fs::create_dir_all(&skill_a_dir).unwrap();
+            fs::create_dir_all(&skill_b_dir).unwrap();
+            let drifted_a = skill_a_dir.join("SKILL.md");
+            let drifted_b = skill_b_dir.join("SKILL.md");
+            fs::write(
+                &drifted_a,
+                "---\nname: deploy-kit\ndescription: Deploy workflow\n---\nstep1\nold_step\n",
+            )
+            .unwrap();
+            fs::write(
+                &drifted_b,
+                "---\nname: deploy-kit\ndescription: Deploy workflow\n---\nstep1\nnew_step\n",
+            )
+            .unwrap();
 
-        p.start_full_hash(10, 10_000);
-        p.inc_full_hash(5, 5_000);
-        let s3 = p.snapshot();
-        assert_eq!(s3.phase, "hashing_full");
-        assert!(s3.percent >= 40.0 && s3.percent <= 95.0);
+            // 2. Skill missing frontmatter -> triggers RULE_SKILL_MISSING_FM
+            let bad_skill = root.join(".cursor").join("skills").join("broken-skill");
+            fs::create_dir_all(&bad_skill).unwrap();
+            fs::write(bad_skill.join("SKILL.md"), "# No frontmatter here").unwrap();
 
-        p.set_phase("analyzing", "Analyzing...");
-        assert_eq!(p.snapshot().percent, 96.0);
+            // 3. VS Code MCP config with wrong root key -> triggers RULE_MCP_VSCODE_WRONG_KEY
+            fs::create_dir_all(root.join(".vscode")).unwrap();
+            fs::write(
+                root.join(".vscode").join("mcp.json"),
+                r#"{"mcpServers": {"demo": {"command": "node"}}}"#,
+            )
+            .unwrap();
 
-        p.finish_ok("Done");
-        let s4 = p.snapshot();
-        assert!(!s4.running);
-        assert_eq!(s4.phase, "done");
-        assert_eq!(s4.percent, 100.0);
-    }
+            // 4. Legacy .cursorrules -> triggers RULE_LEGACY_CURSORRULES
+            fs::write(root.join(".cursorrules"), "Use strict types.").unwrap();
 
-    #[test]
-    fn test_cleaner_safety_blocklist_and_temp_delete() {
-        assert!(validate_path_safe(r"C:\").is_err());
-        assert!(validate_path_safe(r"D:\").is_err());
-        assert!(validate_path_safe(r"C:\Windows\WinSxS").is_err());
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            assert!(validate_path_safe(&profile).is_err());
-            assert!(validate_path_safe(&format!(r"{}\AppData\Local\Temp\junk", profile)).is_ok());
+            // 5. Local LLM runtime config (Ollama Modelfile + LiteLLM)
+            fs::write(root.join("Modelfile"), "FROM llama3.2\n").unwrap();
+            fs::write(root.join("litellm_config.yaml"), "model_list: []\n").unwrap();
+
+            Self {
+                dir,
+                drifted_a,
+                drifted_b,
+            }
         }
-        assert!(validate_path_safe(r"C:\pagefile.sys").is_err());
-
-        let tmp = TempDir::new().unwrap();
-        let junk = tmp.path().join("junk_cache.tmp");
-        fs::write(&junk, b"hello").unwrap();
-        assert!(junk.exists());
-        permanent_delete(&junk.to_string_lossy()).unwrap();
-        assert!(!junk.exists());
-
-        let data_dir = tmp.path().join("data");
-        let prop = add_proposal(
-            &data_dir,
-            "Clean temp".to_string(),
-            "safe".to_string(),
-            vec![junk.to_string_lossy().into_owned()],
-            None,
-            5,
-            "test".to_string(),
-            None,
-            "test".to_string(),
-        )
-        .unwrap();
-        let upd = update_status(&data_dir, &prop.id, "executed").unwrap().unwrap();
-        assert_eq!(upd.status, "executed");
     }
 
     #[test]
-    fn test_3stage_blake3_duplicates_and_heuristics() {
-        let tmp = TempDir::new().unwrap();
-        let root_c = tmp.path().join("RootC");
-        let root_d = tmp.path().join("RootD");
-        let c_dl = root_c.join("Downloads").join("Pack");
-        let d_docs = root_d.join("Documents").join("Pack");
-        fs::create_dir_all(&c_dl).unwrap();
-        fs::create_dir_all(&d_docs).unwrap();
+    fn end_to_end_audit_detects_harnesses_doctor_rules_and_drift_diff() {
+        let ws = TestWorkspace::build();
+        let bundle = ai::run_audit(true, &[ws.dir.path().to_path_buf()]);
 
-        let mut p1 = vec![0x41u8; 300_000];
-        p1[150_000] = 0x55;
-        let mut p1_diff_mid = p1.clone();
-        p1_diff_mid[150_000] = 0xAA;
+        assert!(bundle.scan.total_artifacts >= 7);
+        assert!(!bundle.scan.offer_deep_scan);
 
-        fs::write(c_dl.join("a.bin"), &p1).unwrap();
-        fs::write(d_docs.join("a.bin"), &p1).unwrap();
-        fs::write(c_dl.join("not_dup.bin"), &p1_diff_mid).unwrap();
-
-        let gdrive = root_c
-            .join("Users")
-            .join("Moncho")
-            .join("AppData")
-            .join("Local")
-            .join("Google")
-            .join("DriveFS")
-            .join("123")
-            .join("content_cache");
-        fs::create_dir_all(&gdrive).unwrap();
-        fs::write(gdrive.join("cache_blob"), vec![0x11u8; 1024 * 1024]).unwrap();
-
-        let soft = root_d.join("Software");
-        fs::create_dir_all(&soft).unwrap();
-        fs::write(soft.join("Clip.Studio.Paint.EX.v3.0.0.x64.exe"), vec![0x22u8; 6 * 1024 * 1024]).unwrap();
-        fs::write(soft.join("Clip Studio Paint EX 5.1.2 (x64) Multilingual.exe"), vec![0x33u8; 7 * 1024 * 1024]).unwrap();
-
-        let proj = root_d.join("MyRustProj");
-        fs::create_dir_all(proj.join("target").join("debug")).unwrap();
-        fs::write(proj.join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
-        fs::write(proj.join("target").join("debug").join("big.rlib"), vec![0x44u8; 52 * 1024 * 1024]).unwrap();
-
-        let scan_out = scan_roots(
-            &[
-                root_c.to_string_lossy().into_owned(),
-                root_d.to_string_lossy().into_owned(),
-            ],
-            4,
-        );
-        let (snap, idx) = build_snapshot_and_index(&scan_out, 100_000, 4);
-
-        assert_eq!(snap.duplicates.summary.exact_dup_groups, 1);
-        assert_eq!(snap.duplicates.summary.cross_drive_reclaimable_bytes, 300_000);
-        assert!(snap.duplicates.cross_drive_user[0].suggested_keep.contains("Documents"));
-        assert!(snap
-            .safe_reclaimable
-            .categories
+        // Doctor must fire canonical SSOT rule IDs
+        let rule_ids: Vec<&str> = bundle
+            .doctor
+            .diagnostics
             .iter()
-            .any(|c| c.category.contains("Google DriveFS") && c.bytes == 1024 * 1024));
-        assert!(!snap.review_candidates.multi_version_groups.is_empty());
-        assert_eq!(snap.review_candidates.multi_version_groups[0].items[0].version, "5.1.2");
-        assert!(snap
-            .review_candidates
-            .dev_build_folders
+            .map(|d| d.rule_id.as_str())
+            .collect();
+        assert!(rule_ids.contains(&RULE_MCP_VSCODE_WRONG_KEY));
+        assert!(rule_ids.contains(&RULE_SKILL_MISSING_FM));
+        assert!(rule_ids.contains(&RULE_LEGACY_CURSORRULES));
+
+        // Multi-harness drift must detect deploy-kit and produce a real git diff
+        let drift_group = bundle
+            .multi_harness
+            .groups
             .iter()
-            .any(|d| d.kind == "target"));
-        assert!(!idx.roots.is_empty());
+            .find(|g| g.canonical_name == "deploy-kit")
+            .expect("deploy-kit overlap group");
+        assert_eq!(drift_group.overlap_kind, OverlapKind::DriftedMultiHarness);
+        let diff = drift_group.unified_diff.as_deref().unwrap_or("");
+        assert!(diff.contains("old_step") && diff.contains("new_step"));
 
-        let data_dir = tmp.path().join("data");
-        save_snapshot_and_index(&data_dir, &snap, &idx).unwrap();
-        let prop = add_proposal(
-            &data_dir,
-            "Test Cleanup".to_string(),
-            "safe".to_string(),
-            vec![gdrive.join("cache_blob").to_string_lossy().into_owned()],
-            None,
-            1024 * 1024,
-            "Test rationale".to_string(),
-            None,
-            "test".to_string(),
+        // Syncing resolves the drift into a clean mirror
+        ai::sync_drift_file(&ws.drifted_b, &ws.drifted_a).unwrap();
+        let after = ai::run_audit(true, &[ws.dir.path().to_path_buf()]);
+        let after_group = after
+            .multi_harness
+            .groups
+            .iter()
+            .find(|g| g.canonical_name == "deploy-kit")
+            .expect("deploy-kit after sync");
+        assert_eq!(after_group.overlap_kind, OverlapKind::MirroredMultiHarness);
+    }
+
+    #[test]
+    fn mcp_json_rpc_initialize_and_tools_contract() {
+        let init: Value = serde_json::from_str(
+            &mcp::handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            )
+            .unwrap(),
         )
         .unwrap();
-        update_status(&data_dir, &prop.id, "approved").unwrap();
-        let all = load_proposals(&data_dir);
-        let script = generate_cleanup_script(&all, true);
-        assert!(script.contains("SendToRecycleBin"));
-        assert!(script.contains("Test Cleanup"));
+        assert_eq!(init["result"]["serverInfo"]["name"], "llms-drive-analyzer");
 
-        let init_resp: Value = serde_json::from_str(
-            &handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, &data_dir, None).unwrap(),
+        let tools: Value = serde_json::from_str(
+            &mcp::handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            )
+            .unwrap(),
         )
         .unwrap();
-        assert_eq!(init_resp["result"]["serverInfo"]["name"], "drive-analyzer");
-
-        let tools_resp: Value = serde_json::from_str(
-            &handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, &data_dir, None).unwrap(),
-        )
-        .unwrap();
-        assert!(tools_resp["result"]["tools"]
+        let names: Vec<&str> = tools["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| t["name"] == "open_drive_dashboard"));
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"scan_ai_ecosystem"));
+        assert!(names.contains(&"run_ai_doctor"));
+        assert!(names.contains(&"get_ai_drift_diff"));
+        assert!(names.contains(&"toggle_ai_plugin"));
+        assert!(names.contains(&"get_hardware_and_capacity"));
+    }
 
-        let res_resp: Value = serde_json::from_str(
-            &handle_json_rpc_line(
-                r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://drive-analyzer/app.html"}}"#,
-                &data_dir,
-                None,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(res_resp["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
-
-        let dash_resp: Value = serde_json::from_str(
-            &handle_json_rpc_line(
-                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"open_drive_dashboard","arguments":{}}}"#,
-                &data_dir,
-                None,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(dash_resp["result"]["structuredContent"]["empty"], false);
+    #[test]
+    fn hardware_profiler_measures_real_invariants() {
+        let hw = hardware::probe_hardware_and_capacity();
+        assert!(hw.logical_cores >= 1);
+        assert!(hw.ram_total_gb > 0.0);
+        assert!(hw.benchmark.ram_bandwidth_gb_s > 0.0);
+        assert!(hw.benchmark.cpu_fp32_gflops > 0.0);
+        assert!(!hw.capacity_matrix.is_empty());
+        assert!(!hw.live_runtimes.is_empty());
     }
 }
