@@ -4,7 +4,7 @@ pub mod catalog;
 pub mod drift;
 pub mod validator;
 
-pub use catalog::AiScanReport;
+pub use catalog::{AiScanProgress, AiScanReport};
 pub use drift::{compute_file_diff, sync_drift_file, MultiHarnessReport, OverlapKind};
 pub use validator::{DiagSeverity, DoctorReport};
 
@@ -20,13 +20,30 @@ pub struct AiAuditBundle {
 }
 
 pub fn run_audit(deep: bool, roots: &[PathBuf]) -> AiAuditBundle {
+    run_audit_with_progress(deep, roots, None)
+}
+
+pub fn run_audit_with_progress(
+    deep: bool,
+    roots: &[PathBuf],
+    progress: Option<&AiScanProgress>,
+) -> AiAuditBundle {
     let scan = if deep {
-        catalog::scan_ai_deep(roots)
+        catalog::scan_ai_deep_with_progress(roots, progress)
     } else {
-        catalog::scan_ai_normal(roots)
+        catalog::scan_ai_normal_with_progress(roots, progress)
     };
+    if let Some(p) = progress {
+        p.set_phase("VALIDATING CONFIGS");
+    }
     let doctor = validator::run_doctor(&scan.artifacts);
+    if let Some(p) = progress {
+        p.set_phase("ANALYZING DRIFT");
+    }
     let multi_harness = drift::analyze_multi_harness(&scan.artifacts);
+    if let Some(p) = progress {
+        p.set_phase("DONE");
+    }
     AiAuditBundle {
         scan,
         doctor,

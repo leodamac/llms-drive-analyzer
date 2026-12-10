@@ -1,11 +1,16 @@
 //! Focused cross-platform native desktop GUI for llms-drive-analyzer (eframe / egui).
 
-use crate::ai::{run_audit, sync_drift_file, AiAuditBundle, DiagSeverity, OverlapKind};
+use crate::ai::{
+    run_audit_with_progress, sync_drift_file, AiAuditBundle, AiScanProgress, DiagSeverity,
+    OverlapKind,
+};
 use crate::hardware::{probe_hardware_and_capacity, HardwareReport};
+use crate::updater::{self, UpdateCheckOutcome};
 use anyhow::Result;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use parking_lot::Mutex;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,9 +70,11 @@ struct LlmsAnalyzerApp {
     bundle: Option<AiAuditBundle>,
     hardware: Option<HardwareReport>,
     scanning: Arc<Mutex<bool>>,
+    scan_progress: Arc<AiScanProgress>,
     ready: Arc<Mutex<Option<AiAuditBundle>>>,
     hw_running: Arc<Mutex<bool>>,
     hw_ready: Arc<Mutex<Option<HardwareReport>>>,
+    update_msg: Arc<Mutex<Option<(String, bool)>>>,
     subtab: usize,
     filter: String,
     banner: Option<(String, bool)>,
@@ -75,13 +82,16 @@ struct LlmsAnalyzerApp {
 
 impl Default for LlmsAnalyzerApp {
     fn default() -> Self {
+        updater::cleanup_stale_backup_exe();
         Self {
             bundle: None,
             hardware: None,
             scanning: Arc::new(Mutex::new(false)),
+            scan_progress: Arc::new(AiScanProgress::default()),
             ready: Arc::new(Mutex::new(None)),
             hw_running: Arc::new(Mutex::new(false)),
             hw_ready: Arc::new(Mutex::new(None)),
+            update_msg: Arc::new(Mutex::new(None)),
             subtab: 0,
             filter: String::new(),
             banner: None,
@@ -99,11 +109,35 @@ impl LlmsAnalyzerApp {
         drop(running);
 
         let scanning_flag = Arc::clone(&self.scanning);
+        let progress = Arc::clone(&self.scan_progress);
         let ready_slot = Arc::clone(&self.ready);
         std::thread::spawn(move || {
-            let bundle = run_audit(deep, &[]);
+            let bundle = run_audit_with_progress(deep, &[], Some(&progress));
             *ready_slot.lock() = Some(bundle);
             *scanning_flag.lock() = false;
+        });
+    }
+
+    fn start_update_check(&self) {
+        let slot = Arc::clone(&self.update_msg);
+        std::thread::spawn(move || {
+            let msg = match updater::check_for_update() {
+                Ok(UpdateCheckOutcome::UpdateAvailable(info)) => (
+                    format!(
+                        "Update available: v{} -> v{} ({})",
+                        updater::CURRENT_VERSION,
+                        info.version,
+                        info.html_url
+                    ),
+                    false,
+                ),
+                Ok(UpdateCheckOutcome::UpToDate { latest_version }) => (
+                    format!("Up to date (v{})", latest_version),
+                    false,
+                ),
+                Err(e) => (format!("Update check failed: {}", e), true),
+            };
+            *slot.lock() = Some(msg);
         });
     }
 
@@ -113,6 +147,9 @@ impl LlmsAnalyzerApp {
         }
         if let Some(hw) = self.hw_ready.lock().take() {
             self.hardware = Some(hw);
+        }
+        if let Some(upd) = self.update_msg.lock().take() {
+            self.banner = Some(upd);
         }
     }
 
@@ -171,9 +208,23 @@ impl eframe::App for LlmsAnalyzerApp {
                         {
                             self.start_scan(true);
                         }
+                        if ui.button("Check Update").clicked() {
+                            self.start_update_check();
+                        }
                         if is_scanning {
                             ui.spinner();
-                            ui.label(RichText::new("Scanning AI harnesses & local runtimes...").color(ACCENT));
+                            let phase = self.scan_progress.phase.lock().clone();
+                            let dirs = self.scan_progress.scanned_dirs.load(Ordering::Relaxed);
+                            let files = self.scan_progress.scanned_files.load(Ordering::Relaxed);
+                            let arts = self.scan_progress.artifacts_found.load(Ordering::Relaxed);
+                            let secs = self.scan_progress.elapsed_secs();
+                            ui.label(
+                                RichText::new(format!(
+                                    "[{}] {} dirs | {} files | {} artifacts | {:.1}s",
+                                    phase, dirs, files, arts, secs
+                                ))
+                                .color(ACCENT),
+                            );
                         }
                     });
 
