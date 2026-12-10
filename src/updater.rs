@@ -107,10 +107,10 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 /// Restrict download and release links to official GitHub HTTPS origins.
 pub fn is_trusted_github_url(url: &str) -> bool {
     let u = url.trim();
-    u.starts_with("https://github.com/")
+    u.starts_with("https://github.com/leodamac/llms-drive-analyzer/")
         || u.starts_with("https://objects.githubusercontent.com/")
         || u.starts_with("https://release-assets.githubusercontent.com/")
-        || u.starts_with("https://api.github.com/")
+        || u.starts_with("https://api.github.com/repos/leodamac/llms-drive-analyzer/")
 }
 
 /// Parse GitHub's native release asset `digest` field (e.g. `sha256:<64-hex>`)
@@ -407,14 +407,14 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
     check_dir_writable(exe_dir)?;
 
     let pid = std::process::id();
-    let staging_dir = std::env::temp_dir().join(format!(
-        "drive-analyzer-update-{}-{}",
+    let staging_dir = exe_dir.join(format!(
+        ".llms-drive-analyzer-update-{}-{}",
         release.version, pid
     ));
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(&staging_dir);
     }
-    fs::create_dir_all(&staging_dir).context("Failed to create temporary update folder")?;
+    fs::create_dir(&staging_dir).context("Failed to create isolated update staging folder")?;
 
     let new_exe = staging_dir.join(WINDOWS_EXE_ASSET_NAME);
     set_install_progress(
@@ -424,17 +424,21 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
     );
     curl_download_file(exe_url, &new_exe, 180)?;
 
-    if let Some(expected) = release.exe_sha256.as_deref() {
-        set_install_progress(state, "verifying", "Verifying SHA-256 digest...");
-        let actual = compute_file_sha256(&new_exe)?;
-        if actual != expected {
-            bail!(
-                "SHA-256 mismatch for {} (expected {}, got {})",
-                WINDOWS_EXE_ASSET_NAME,
-                expected,
-                actual
-            );
-        }
+    let expected = release.exe_sha256.as_deref().ok_or_else(|| {
+        anyhow!(
+            "Refusing to install {}: release is missing a verified SHA-256 digest",
+            WINDOWS_EXE_ASSET_NAME
+        )
+    })?;
+    set_install_progress(state, "verifying", "Verifying SHA-256 digest...");
+    let actual = compute_file_sha256(&new_exe)?;
+    if actual != expected {
+        bail!(
+            "SHA-256 mismatch for {} (expected {}, got {})",
+            WINDOWS_EXE_ASSET_NAME,
+            expected,
+            actual
+        );
     }
 
     let new_meta = fs::metadata(&new_exe).with_context(|| {
@@ -449,7 +453,12 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
 
     set_install_progress(state, "launching", "Launching installer helper...");
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
-    let log_file = std::env::temp_dir().join("drive-analyzer-update-helper.log");
+    let log_dir = dirs::data_local_dir()
+        .unwrap_or_else(|| exe_dir.to_path_buf())
+        .join("llms-drive-analyzer")
+        .join("logs");
+    let _ = fs::create_dir_all(&log_dir);
+    let log_file = log_dir.join("update-helper.log");
     spawn_apply_update_helper(pid, &new_exe, &cur_exe, &staging_dir, &cli_args, &log_file)?;
 
     let mut st = state.lock();
@@ -641,7 +650,7 @@ mod tests {
             "tag_name": "v0.2.0",
             "name": "Drive Analyzer v0.2.0",
             "body": "Added auto-updater",
-            "html_url": "https://github.com/rimacias/drive-analyzer/releases/tag/v0.2.0",
+            "html_url": "https://github.com/leodamac/llms-drive-analyzer/releases/tag/v0.2.0",
             "published_at": "2026-12-04T03:00:00Z",
             "draft": false,
             "prerelease": false,
