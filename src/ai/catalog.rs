@@ -839,6 +839,7 @@ fn walk_dir_for_ai(
     deep: bool,
     max_depth: usize,
     env: &ScanEnv,
+    visited_dirs: &mut HashSet<PathBuf>,
     progress: Option<&AiScanProgress>,
     out: &mut Vec<AiArtifact>,
 ) {
@@ -859,7 +860,7 @@ fn walk_dir_for_ai(
 
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
-        if depth > max_depth {
+        if depth > max_depth || !visited_dirs.insert(dir.clone()) {
             continue;
         }
         if let Some(p) = progress {
@@ -910,9 +911,10 @@ pub fn scan_ai_normal_with_progress(
             roots.push(r.clone());
         }
     }
+    let mut visited_dirs = HashSet::new();
     let mut artifacts = Vec::new();
     for r in &roots {
-        walk_dir_for_ai(r, false, 10, &env, progress, &mut artifacts);
+        walk_dir_for_ai(r, false, 10, &env, &mut visited_dirs, progress, &mut artifacts);
     }
     build_ai_report("normal", &roots, artifacts, t0.elapsed().as_secs_f64(), true)
 }
@@ -931,9 +933,10 @@ pub fn scan_ai_deep_with_progress(
     } else {
         custom_roots.to_vec()
     };
+    let mut visited_dirs = HashSet::new();
     let mut artifacts = Vec::new();
     for r in &roots {
-        walk_dir_for_ai(r, true, 16, &env, progress, &mut artifacts);
+        walk_dir_for_ai(r, true, 16, &env, &mut visited_dirs, progress, &mut artifacts);
     }
     build_ai_report("deep", &roots, artifacts, t0.elapsed().as_secs_f64(), false)
 }
