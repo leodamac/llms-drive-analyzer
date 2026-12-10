@@ -6,6 +6,7 @@ mod gui;
 mod hardware;
 mod mcp;
 mod server;
+mod updater;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -52,6 +53,8 @@ enum Commands {
     },
     /// Profile local CPU, RAM, GPU/VRAM, live LLM runtimes, micro-benchmark, and max parameter capacity
     Hardware,
+    /// Check GitHub Releases for a newer version of llms-drive-analyzer
+    CheckUpdate,
     /// Launch the native desktop GUI (default)
     Gui,
     /// Start the embedded HTTP API & Web UI server
@@ -187,6 +190,24 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Commands::CheckUpdate => match updater::check_for_update()? {
+            updater::UpdateCheckOutcome::UpdateAvailable(info) => {
+                println!(
+                    "Update available: v{} -> v{} ({})\nRelease URL: {}",
+                    updater::CURRENT_VERSION,
+                    info.version,
+                    info.name,
+                    info.html_url
+                );
+            }
+            updater::UpdateCheckOutcome::UpToDate { latest_version } => {
+                println!(
+                    "Up to date: current v{}, latest GitHub release v{}",
+                    updater::CURRENT_VERSION,
+                    latest_version
+                );
+            }
+        },
         Commands::Gui => gui::run_native_gui()?,
         Commands::Web { port } => server::run_server(port)?,
         Commands::Mcp => mcp::run_mcp_stdio()?,
