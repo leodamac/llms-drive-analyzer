@@ -86,14 +86,13 @@ jobs:
         if: steps.version.outputs.should_release == 'true'
         run: cargo build --release
 
-      - name: Package AI Plugin bundle (MCP + Skills + Rules + Binary)
+      - name: Package OS-agnostic AI Plugin bundle (no binary embedded)
         if: steps.version.outputs.should_release == 'true'
         shell: pwsh
         run: |
           $stage = "target/release/plugin-stage/llms-drive-analyzer"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item -Recurse -Force "plugin/*" $stage
-          Copy-Item -Force "target/release/llms-drive-analyzer.exe" $stage
           Compress-Archive -Path $stage -DestinationPath "target/release/llms-drive-analyzer-plugin.zip" -Force
 
       - name: Publish GitHub Release
@@ -107,3 +106,5 @@ jobs:
           files: |
             target/release/llms-drive-analyzer.exe
             target/release/llms-drive-analyzer-plugin.zip
+            plugin/mcp_config.json
+            plugin/vscode-mcp.json
