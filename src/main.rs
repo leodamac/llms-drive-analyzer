@@ -4,6 +4,7 @@
 mod ai;
 mod gui;
 mod hardware;
+mod llm;
 mod logger;
 mod mcp;
 mod server;
