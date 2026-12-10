@@ -95,13 +95,19 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package OS-agnostic AI Plugin bundle
+      - name: Package OS-agnostic AI Plugin bundle & SHA256SUMS
         shell: pwsh
         run: |
           $stage = "target/release/plugin-stage/llms-drive-analyzer"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item -Recurse -Force "plugin/*" $stage
           Compress-Archive -Path $stage -DestinationPath "target/release/llms-drive-analyzer-plugin.zip" -Force
+          $exeHash = (Get-FileHash "target/release/llms-drive-analyzer.exe" -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash "target/release/llms-drive-analyzer-plugin.zip" -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$exeHash  llms-drive-analyzer.exe"
+            "$zipHash  llms-drive-analyzer-plugin.zip"
+          ) | Set-Content -Path "target/release/SHA256SUMS.txt" -Encoding utf8
 
       - name: Attach artifacts to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -110,5 +116,6 @@ jobs:
           files: |
             target/release/llms-drive-analyzer.exe
             target/release/llms-drive-analyzer-plugin.zip
+            target/release/SHA256SUMS.txt
             plugin/mcp_config.json
             plugin/vscode-mcp.json
