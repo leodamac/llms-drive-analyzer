@@ -649,41 +649,42 @@ fn infer_harness_from_path(full_lower: &str) -> AiHarness {
     }
 }
 
-fn infer_scope_and_project(path: &Path) -> (AiScope, Option<String>) {
+struct ScanEnv {
+    global_markers: Vec<String>,
+}
+
+impl ScanEnv {
+    fn detect() -> Self {
+        let mut global_markers = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            let home_l = norm_lower(&home);
+            for sub in [
+                ".gemini", ".claude", ".cursor", ".codeium", ".codex", ".continue", ".hermes",
+                ".agents", ".warp", ".ollama", ".lmstudio", ".litellm", ".open-webui", ".localai",
+                ".tabby",
+            ] {
+                global_markers.push(format!("{}/{}/", home_l, sub));
+            }
+        }
+        if let Some(cfg) = dirs::config_dir() {
+            global_markers.push(norm_lower(&cfg));
+        }
+        if let Some(local) = dirs::data_local_dir() {
+            global_markers.push(norm_lower(&local));
+        }
+        Self { global_markers }
+    }
+}
+
+fn infer_scope_and_project(path: &Path, env: &ScanEnv) -> (AiScope, Option<String>) {
     let full_lower = norm_lower(path);
     if full_lower.contains("/builtin/") {
         return (AiScope::Builtin, None);
     }
-    if let Some(home) = dirs::home_dir() {
-        let home_l = norm_lower(&home);
-        for global_marker in [
-            format!("{}/.gemini/", home_l),
-            format!("{}/.claude/", home_l),
-            format!("{}/.cursor/", home_l),
-            format!("{}/.codeium/", home_l),
-            format!("{}/.codex/", home_l),
-            format!("{}/.continue/", home_l),
-            format!("{}/.hermes/", home_l),
-            format!("{}/.agents/", home_l),
-            format!("{}/.warp/", home_l),
-        ] {
-            if full_lower.starts_with(&global_marker) {
-                return (AiScope::Global, None);
-            }
-        }
-    }
-    if let Some(cfg) = dirs::config_dir() {
-        if full_lower.starts_with(&norm_lower(&cfg)) {
-            return (AiScope::Global, None);
-        }
-    }
-    if let Some(local) = dirs::data_local_dir() {
-        if full_lower.starts_with(&norm_lower(&local)) {
-            return (AiScope::Global, None);
-        }
+    if env.global_markers.iter().any(|m| full_lower.starts_with(m)) {
+        return (AiScope::Global, None);
     }
 
-    // Walk up looking for .git to find project root
     let mut cur = path.parent();
     while let Some(dir) = cur {
         if dir.join(".git").exists() {
@@ -772,7 +773,12 @@ fn is_cloud_only_placeholder(_meta: &fs::Metadata) -> bool {
     false
 }
 
-fn inspect_artifact(path: &Path, harness: AiHarness, kind: AiArtifactKind) -> Option<AiArtifact> {
+fn inspect_artifact(
+    path: &Path,
+    harness: AiHarness,
+    kind: AiArtifactKind,
+    env: &ScanEnv,
+) -> Option<AiArtifact> {
     let sym_meta = fs::symlink_metadata(path).ok()?;
     let is_symlink = sym_meta.file_type().is_symlink();
     let symlink_target = if is_symlink {
@@ -791,7 +797,7 @@ fn inspect_artifact(path: &Path, harness: AiHarness, kind: AiArtifactKind) -> Op
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let (scope, project_root) = infer_scope_and_project(path);
+    let (scope, project_root) = infer_scope_and_project(path, env);
 
     let (lines, tokens_est, blake3_hash, frontmatter) =
         if cloud_only || kind == AiArtifactKind::LocalModel || size_bytes > 4 * 1024 * 1024 {
@@ -832,6 +838,7 @@ fn walk_dir_for_ai(
     root: &Path,
     deep: bool,
     max_depth: usize,
+    env: &ScanEnv,
     progress: Option<&AiScanProgress>,
     out: &mut Vec<AiArtifact>,
 ) {
@@ -840,7 +847,7 @@ fn walk_dir_for_ai(
             p.scanned_files.fetch_add(1, Ordering::Relaxed);
         }
         if let Some((h, k)) = classify_ai_path(root) {
-            if let Some(a) = inspect_artifact(root, h, k) {
+            if let Some(a) = inspect_artifact(root, h, k, env) {
                 if let Some(p) = progress {
                     p.artifacts_found.fetch_add(1, Ordering::Relaxed);
                 }
@@ -876,7 +883,7 @@ fn walk_dir_for_ai(
                     prog.scanned_files.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some((h, k)) = classify_ai_path(&p) {
-                    if let Some(a) = inspect_artifact(&p, h, k) {
+                    if let Some(a) = inspect_artifact(&p, h, k, env) {
                         if let Some(prog) = progress {
                             prog.artifacts_found.fetch_add(1, Ordering::Relaxed);
                         }
@@ -888,7 +895,6 @@ fn walk_dir_for_ai(
     }
 }
 
-/// Fast Normal Scan: scans all cross-platform global AI locations + optional user project roots.
 pub fn scan_ai_normal_with_progress(
     extra_roots: &[PathBuf],
     progress: Option<&AiScanProgress>,
@@ -897,6 +903,7 @@ pub fn scan_ai_normal_with_progress(
     if let Some(p) = progress {
         p.reset("SCANNING (NORMAL)");
     }
+    let env = ScanEnv::detect();
     let mut roots = discover_global_ai_roots();
     for r in extra_roots {
         if r.exists() && !roots.contains(r) {
@@ -905,12 +912,11 @@ pub fn scan_ai_normal_with_progress(
     }
     let mut artifacts = Vec::new();
     for r in &roots {
-        walk_dir_for_ai(r, false, 10, progress, &mut artifacts);
+        walk_dir_for_ai(r, false, 10, &env, progress, &mut artifacts);
     }
     build_ai_report("normal", &roots, artifacts, t0.elapsed().as_secs_f64(), true)
 }
 
-/// Deep / Advanced Scan: scans all system volumes (or custom roots) for non-standard installations.
 pub fn scan_ai_deep_with_progress(
     custom_roots: &[PathBuf],
     progress: Option<&AiScanProgress>,
@@ -919,6 +925,7 @@ pub fn scan_ai_deep_with_progress(
     if let Some(p) = progress {
         p.reset("DEEP SCANNING DRIVES");
     }
+    let env = ScanEnv::detect();
     let roots = if custom_roots.is_empty() {
         discover_all_system_roots()
     } else {
@@ -926,7 +933,7 @@ pub fn scan_ai_deep_with_progress(
     };
     let mut artifacts = Vec::new();
     for r in &roots {
-        walk_dir_for_ai(r, true, 16, progress, &mut artifacts);
+        walk_dir_for_ai(r, true, 16, &env, progress, &mut artifacts);
     }
     build_ai_report("deep", &roots, artifacts, t0.elapsed().as_secs_f64(), false)
 }
