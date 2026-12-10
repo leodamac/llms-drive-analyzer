@@ -753,6 +753,25 @@ fn canonical_name_for(path: &Path, kind: AiArtifactKind, fm: Option<&Frontmatter
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+#[cfg(windows)]
+fn is_cloud_only_placeholder(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    let attrs = meta.file_attributes();
+    (attrs
+        & (FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+        != 0
+}
+
+#[cfg(not(windows))]
+fn is_cloud_only_placeholder(_meta: &fs::Metadata) -> bool {
+    false
+}
+
 fn inspect_artifact(path: &Path, harness: AiHarness, kind: AiArtifactKind) -> Option<AiArtifact> {
     let sym_meta = fs::symlink_metadata(path).ok()?;
     let is_symlink = sym_meta.file_type().is_symlink();
@@ -764,6 +783,7 @@ fn inspect_artifact(path: &Path, harness: AiHarness, kind: AiArtifactKind) -> Op
 
     let meta = fs::metadata(path).unwrap_or(sym_meta);
     let size_bytes = meta.len();
+    let cloud_only = is_cloud_only_placeholder(&meta);
     let mtime = meta
         .modified()
         .ok()
@@ -774,7 +794,7 @@ fn inspect_artifact(path: &Path, harness: AiHarness, kind: AiArtifactKind) -> Op
     let (scope, project_root) = infer_scope_and_project(path);
 
     let (lines, tokens_est, blake3_hash, frontmatter) =
-        if kind == AiArtifactKind::LocalModel || size_bytes > 4 * 1024 * 1024 {
+        if cloud_only || kind == AiArtifactKind::LocalModel || size_bytes > 4 * 1024 * 1024 {
             (0, 0, None, None)
         } else if let Ok(bytes) = fs::read(path) {
             let hash = blake3::hash(&bytes).to_hex().to_string();
