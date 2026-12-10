@@ -3,8 +3,19 @@ name: CI & Release
 on:
   push:
     branches:
-      - "**"
+      - main
+    paths-ignore:
+      - "**/*.md"
+      - ".gitignore"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - ".gitignore"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: write
@@ -26,6 +37,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "llms-drive-analyzer-win"
 
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -65,6 +78,9 @@ jobs:
       - name: Cache Cargo artifacts
         if: steps.version.outputs.should_release == 'true'
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "llms-drive-analyzer-win"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
         if: steps.version.outputs.should_release == 'true'
