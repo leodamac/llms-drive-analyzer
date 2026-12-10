@@ -154,6 +154,18 @@ fn tool_definitions() -> Value {
                 "name": "get_hardware_and_capacity",
                 "description": "Profile local CPU, RAM, GPU/VRAM, live LLM runtime ports, run a ~300ms micro-benchmark (RAM GB/s, CPU GFLOPS, Disk MB/s), and calculate local LLM parameter capacity.",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "export_ai_wiki",
+                "description": "Generate an agent-friendly OKF (Open Knowledge Format) Markdown Wiki + llms.txt from the AI ecosystem audit and hardware capacity profile.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["out_dir"],
+                    "properties": {
+                        "out_dir": { "type": "string" },
+                        "deep": { "type": "boolean", "default": false }
+                    }
+                }
             }
         ]
     })
@@ -254,6 +266,21 @@ fn call_tool(params: &Value) -> Result<Value, (i32, String)> {
                     hw.benchmark.cpu_fp32_gflops
                 ),
                 val,
+            )
+        }
+        "export_ai_wiki" => {
+            let out_dir = args
+                .get("out_dir")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `out_dir`".to_string()))?;
+            let deep = args.get("deep").and_then(|v| v.as_bool()).unwrap_or(false);
+            let bundle = ai::run_audit(deep, &[]);
+            let hw = crate::hardware::probe_hardware_and_capacity();
+            let dir = ai::export_okf_wiki(std::path::Path::new(out_dir), &bundle, Some(&hw))
+                .map_err(|e| (-32000, e.to_string()))?;
+            ok_tool(
+                format!("Exported OKF Agent Wiki + llms.txt to {}", dir.display()),
+                json!({ "out_dir": dir, "files": ["llms.txt", "index.md", "harnesses.md", "doctor.md", "drift.md", "hardware.md", "log.md"] }),
             )
         }
         _ => Err((-32601, format!("Unknown tool: {}", name))),

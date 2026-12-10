@@ -55,6 +55,16 @@ enum Commands {
     },
     /// Profile local CPU, RAM, GPU/VRAM, live LLM runtimes, micro-benchmark, and max parameter capacity
     Hardware,
+    /// Export an agent-friendly OKF Markdown Wiki + llms.txt knowledge base
+    ExportWiki {
+        /// Output directory for the generated OKF wiki
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = false)]
+        deep: bool,
+        #[arg(long)]
+        roots: Vec<PathBuf>,
+    },
     /// Check GitHub Releases for a newer version of llms-drive-analyzer
     CheckUpdate,
     /// Launch the native desktop GUI (default)
@@ -195,6 +205,15 @@ fn main() -> Result<()> {
                     c.params_b, c.quant, c.est_total_gb_8k_ctx, c.fit, c.est_cpu_tok_s
                 );
             }
+        }
+        Commands::ExportWiki { out, deep, roots } => {
+            let bundle = ai::run_audit(deep, &roots);
+            let hw = hardware::probe_hardware_and_capacity();
+            let dir = ai::export_okf_wiki(&out, &bundle, Some(&hw))?;
+            println!(
+                "[export-wiki] Generated OKF Agent Wiki + llms.txt at {}",
+                dir.display()
+            );
         }
         Commands::CheckUpdate => match updater::check_for_update()? {
             updater::UpdateCheckOutcome::UpdateAvailable(info) => {

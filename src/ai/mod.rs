@@ -3,10 +3,12 @@
 pub mod catalog;
 pub mod drift;
 pub mod validator;
+pub mod wiki;
 
 pub use catalog::{AiScanProgress, AiScanReport};
 pub use drift::{compute_file_diff, sync_drift_file, MultiHarnessReport, OverlapKind};
 pub use validator::{DiagSeverity, DoctorReport};
+pub use wiki::{export_okf_wiki, render_summary_markdown};
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
