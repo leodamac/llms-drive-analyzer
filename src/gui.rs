@@ -3,8 +3,8 @@
 //! accessibility font scaling, live scan progress, and self-updater modal.
 
 use crate::ai::{
-    run_audit_with_progress, sync_drift_file, AiAuditBundle, AiScanProgress, DiagSeverity,
-    OverlapKind,
+    export_okf_wiki, render_summary_markdown, run_audit_with_progress, sync_drift_file,
+    AiAuditBundle, AiScanProgress, DiagSeverity, OverlapKind,
 };
 use crate::hardware::{probe_hardware_and_capacity, HardwareReport};
 use crate::updater::{self, ReleaseInfo, UpdateCheckOutcome, UpdateInstallState};
@@ -281,6 +281,29 @@ impl eframe::App for LlmsAnalyzerApp {
                         if ui.button("Check Update").clicked() {
                             self.start_update_check();
                         }
+                        if let Some(bundle) = &self.bundle {
+                            if ui.button("Copy Result").clicked() {
+                                let md = render_summary_markdown(bundle, self.hardware.as_ref());
+                                ui.ctx().copy_text(md);
+                                self.banner = Some(("Copied audit summary (Markdown) to clipboard.".to_string(), false));
+                            }
+                            if ui.button("Export Agent Wiki (OKF)").clicked() {
+                                let out_dir = dirs::data_local_dir()
+                                    .unwrap_or_else(std::env::temp_dir)
+                                    .join("llms-drive-analyzer")
+                                    .join("ai-wiki");
+                                match export_okf_wiki(&out_dir, bundle, self.hardware.as_ref()) {
+                                    Ok(p) => {
+                                        let p_str = p.to_string_lossy().into_owned();
+                                        ui.ctx().copy_text(p_str.clone());
+                                        self.banner = Some((format!("Exported OKF Wiki to {} (path copied)", p_str), false));
+                                    }
+                                    Err(e) => {
+                                        self.banner = Some((format!("Wiki export failed: {}", e), true));
+                                    }
+                                }
+                            }
+                        }
 
                         ui.add_space(12.0);
                         // Accessibility & OS Appearance controls
@@ -516,6 +539,9 @@ fn render_artifacts(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, 
                     if ui.small_button("Open").clicked() {
                         open_in_file_manager(&a.path);
                     }
+                    if ui.small_button("Copy Path").clicked() {
+                        ui.ctx().copy_text(a.path.clone());
+                    }
                 });
                 ui.label(RichText::new(&a.path).monospace().small().color(pal.muted));
             });
@@ -558,7 +584,12 @@ fn render_doctor(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, pal
                 });
                 ui.label(&d.message);
                 ui.label(RichText::new(format!("Fix: {}", d.suggested_fix)).color(pal.green).small());
-                ui.label(RichText::new(&d.path).monospace().small().color(pal.muted));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&d.path).monospace().small().color(pal.muted));
+                    if ui.small_button("Copy Path").clicked() {
+                        ui.ctx().copy_text(d.path.clone());
+                    }
+                });
             });
         ui.add_space(4.0);
     }
