@@ -1,10 +1,53 @@
 //! Cross-platform AI harness, LLM, skill, rule, plugin, hook, MCP, memory, and model discovery.
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, UNIX_EPOCH};
+
+pub struct AiScanProgress {
+    pub phase: Mutex<String>,
+    pub scanned_dirs: AtomicU64,
+    pub scanned_files: AtomicU64,
+    pub artifacts_found: AtomicU64,
+    started_at: Mutex<Option<Instant>>,
+}
+
+impl Default for AiScanProgress {
+    fn default() -> Self {
+        Self {
+            phase: Mutex::new("IDLE".to_string()),
+            scanned_dirs: AtomicU64::new(0),
+            scanned_files: AtomicU64::new(0),
+            artifacts_found: AtomicU64::new(0),
+            started_at: Mutex::new(None),
+        }
+    }
+}
+
+impl AiScanProgress {
+    pub fn reset(&self, phase: &str) {
+        *self.phase.lock() = phase.to_string();
+        self.scanned_dirs.store(0, Ordering::Relaxed);
+        self.scanned_files.store(0, Ordering::Relaxed);
+        self.artifacts_found.store(0, Ordering::Relaxed);
+        *self.started_at.lock() = Some(Instant::now());
+    }
+
+    pub fn set_phase(&self, phase: &str) {
+        *self.phase.lock() = phase.to_string();
+    }
+
+    pub fn elapsed_secs(&self) -> f64 {
+        self.started_at
+            .lock()
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AiHarness {
@@ -710,6 +753,25 @@ fn canonical_name_for(path: &Path, kind: AiArtifactKind, fm: Option<&Frontmatter
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+#[cfg(windows)]
+fn is_cloud_only_placeholder(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    let attrs = meta.file_attributes();
+    (attrs
+        & (FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+        != 0
+}
+
+#[cfg(not(windows))]
+fn is_cloud_only_placeholder(_meta: &fs::Metadata) -> bool {
+    false
+}
+
 fn inspect_artifact(path: &Path, harness: AiHarness, kind: AiArtifactKind) -> Option<AiArtifact> {
     let sym_meta = fs::symlink_metadata(path).ok()?;
     let is_symlink = sym_meta.file_type().is_symlink();
@@ -721,6 +783,7 @@ fn inspect_artifact(path: &Path, harness: AiHarness, kind: AiArtifactKind) -> Op
 
     let meta = fs::metadata(path).unwrap_or(sym_meta);
     let size_bytes = meta.len();
+    let cloud_only = is_cloud_only_placeholder(&meta);
     let mtime = meta
         .modified()
         .ok()
@@ -731,7 +794,7 @@ fn inspect_artifact(path: &Path, harness: AiHarness, kind: AiArtifactKind) -> Op
     let (scope, project_root) = infer_scope_and_project(path);
 
     let (lines, tokens_est, blake3_hash, frontmatter) =
-        if kind == AiArtifactKind::LocalModel || size_bytes > 4 * 1024 * 1024 {
+        if cloud_only || kind == AiArtifactKind::LocalModel || size_bytes > 4 * 1024 * 1024 {
             (0, 0, None, None)
         } else if let Ok(bytes) = fs::read(path) {
             let hash = blake3::hash(&bytes).to_hex().to_string();
@@ -765,10 +828,22 @@ fn inspect_artifact(path: &Path, harness: AiHarness, kind: AiArtifactKind) -> Op
     })
 }
 
-fn walk_dir_for_ai(root: &Path, deep: bool, max_depth: usize, out: &mut Vec<AiArtifact>) {
+fn walk_dir_for_ai(
+    root: &Path,
+    deep: bool,
+    max_depth: usize,
+    progress: Option<&AiScanProgress>,
+    out: &mut Vec<AiArtifact>,
+) {
     if root.is_file() {
+        if let Some(p) = progress {
+            p.scanned_files.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some((h, k)) = classify_ai_path(root) {
             if let Some(a) = inspect_artifact(root, h, k) {
+                if let Some(p) = progress {
+                    p.artifacts_found.fetch_add(1, Ordering::Relaxed);
+                }
                 out.push(a);
             }
         }
@@ -779,6 +854,9 @@ fn walk_dir_for_ai(root: &Path, deep: bool, max_depth: usize, out: &mut Vec<AiAr
     while let Some((dir, depth)) = stack.pop() {
         if depth > max_depth {
             continue;
+        }
+        if let Some(p) = progress {
+            p.scanned_dirs.fetch_add(1, Ordering::Relaxed);
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -794,8 +872,14 @@ fn walk_dir_for_ai(root: &Path, deep: bool, max_depth: usize, out: &mut Vec<AiAr
                     stack.push((p, depth + 1));
                 }
             } else if ft.is_file() || ft.is_symlink() {
+                if let Some(prog) = progress {
+                    prog.scanned_files.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some((h, k)) = classify_ai_path(&p) {
                     if let Some(a) = inspect_artifact(&p, h, k) {
+                        if let Some(prog) = progress {
+                            prog.artifacts_found.fetch_add(1, Ordering::Relaxed);
+                        }
                         out.push(a);
                     }
                 }
@@ -805,8 +889,14 @@ fn walk_dir_for_ai(root: &Path, deep: bool, max_depth: usize, out: &mut Vec<AiAr
 }
 
 /// Fast Normal Scan: scans all cross-platform global AI locations + optional user project roots.
-pub fn scan_ai_normal(extra_roots: &[PathBuf]) -> AiScanReport {
+pub fn scan_ai_normal_with_progress(
+    extra_roots: &[PathBuf],
+    progress: Option<&AiScanProgress>,
+) -> AiScanReport {
     let t0 = Instant::now();
+    if let Some(p) = progress {
+        p.reset("SCANNING (NORMAL)");
+    }
     let mut roots = discover_global_ai_roots();
     for r in extra_roots {
         if r.exists() && !roots.contains(r) {
@@ -815,14 +905,20 @@ pub fn scan_ai_normal(extra_roots: &[PathBuf]) -> AiScanReport {
     }
     let mut artifacts = Vec::new();
     for r in &roots {
-        walk_dir_for_ai(r, false, 10, &mut artifacts);
+        walk_dir_for_ai(r, false, 10, progress, &mut artifacts);
     }
     build_ai_report("normal", &roots, artifacts, t0.elapsed().as_secs_f64(), true)
 }
 
 /// Deep / Advanced Scan: scans all system volumes (or custom roots) for non-standard installations.
-pub fn scan_ai_deep(custom_roots: &[PathBuf]) -> AiScanReport {
+pub fn scan_ai_deep_with_progress(
+    custom_roots: &[PathBuf],
+    progress: Option<&AiScanProgress>,
+) -> AiScanReport {
     let t0 = Instant::now();
+    if let Some(p) = progress {
+        p.reset("DEEP SCANNING DRIVES");
+    }
     let roots = if custom_roots.is_empty() {
         discover_all_system_roots()
     } else {
@@ -830,7 +926,7 @@ pub fn scan_ai_deep(custom_roots: &[PathBuf]) -> AiScanReport {
     };
     let mut artifacts = Vec::new();
     for r in &roots {
-        walk_dir_for_ai(r, true, 16, &mut artifacts);
+        walk_dir_for_ai(r, true, 16, progress, &mut artifacts);
     }
     build_ai_report("deep", &roots, artifacts, t0.elapsed().as_secs_f64(), false)
 }

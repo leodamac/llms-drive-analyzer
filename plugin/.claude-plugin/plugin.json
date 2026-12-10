@@ -1,0 +1,6 @@
+{
+  "name": "llms-drive-analyzer",
+  "description": "Cross-platform AI ecosystem, Config Doctor, multi-harness drift diff, and local LLM hardware profiler.",
+  "version": "0.2.0",
+  "repository": "https://github.com/leodamac/llms-drive-analyzer"
+}

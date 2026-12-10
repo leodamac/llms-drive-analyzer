@@ -22,6 +22,7 @@ pub fn run_server(port: u16) -> Result<()> {
     Ok(())
 }
 
+const UI_HTML: &str = include_str!("../assets/ui.html");
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 fn percent_decode(s: &str) -> String {
@@ -114,7 +115,28 @@ fn handle_client(mut stream: TcpStream) -> Result<()> {
     }
 
     match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                UI_HTML.len()
+            );
+            stream.write_all(header.as_bytes())?;
+            stream.write_all(UI_HTML.as_bytes())?;
+            Ok(())
+        }
         ("GET", "/api/health") => send_json(&mut stream, "200 OK", &json!({ "ok": true })),
+        ("POST", "/api/llm/advise") => {
+            let req: crate::llm::LlmRequest = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => return send_json(&mut stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+            };
+            let bundle = ai::run_audit(false, &[]);
+            let hw = crate::hardware::probe_hardware_and_capacity();
+            match crate::llm::request_ecosystem_advice(&bundle, Some(&hw), &req) {
+                Ok(resp) => send_json(&mut stream, "200 OK", &resp),
+                Err(e) => send_json(&mut stream, "502 Bad Gateway", &json!({ "error": e.to_string() })),
+            }
+        }
         ("GET", "/api/hardware") => {
             let hw = crate::hardware::probe_hardware_and_capacity();
             send_json(&mut stream, "200 OK", &hw)

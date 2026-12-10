@@ -1,0 +1,8 @@
+{
+  "servers": {
+    "llms-drive-analyzer": {
+      "command": "llms-drive-analyzer",
+      "args": ["mcp"]
+    }
+  }
+}

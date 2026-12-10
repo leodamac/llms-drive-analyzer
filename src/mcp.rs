@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
+const UI_HTML: &str = include_str!("../assets/ui.html");
+const UI_RESOURCE_URI: &str = "ui://llms-drive-analyzer/app.html";
+
 pub fn run_mcp_stdio() -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -54,7 +57,7 @@ pub fn handle_json_rpc_line(line: &str) -> Option<String> {
     let result = match method {
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
+            "capabilities": { "tools": {}, "resources": {} },
             "serverInfo": {
                 "name": "llms-drive-analyzer",
                 "version": env!("CARGO_PKG_VERSION")
@@ -63,6 +66,28 @@ pub fn handle_json_rpc_line(line: &str) -> Option<String> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tool_definitions()),
         "tools/call" => call_tool(&params),
+        "resources/list" => Ok(json!({
+            "resources": [{
+                "uri": UI_RESOURCE_URI,
+                "name": "LLMs Drive Analyzer App",
+                "description": "Interactive AI ecosystem, Config Doctor, Drift Diff, and Hardware Capacity dashboard",
+                "mimeType": "text/html;profile=mcp-app"
+            }]
+        })),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+            if uri == UI_RESOURCE_URI {
+                Ok(json!({
+                    "contents": [{
+                        "uri": UI_RESOURCE_URI,
+                        "mimeType": "text/html;profile=mcp-app",
+                        "text": UI_HTML
+                    }]
+                }))
+            } else {
+                Err((-32602, format!("Unknown resource URI: {}", uri)))
+            }
+        }
         _ => Err((-32601, format!("Method not found: {}", method))),
     };
 
@@ -129,6 +154,18 @@ fn tool_definitions() -> Value {
                 "name": "get_hardware_and_capacity",
                 "description": "Profile local CPU, RAM, GPU/VRAM, live LLM runtime ports, run a ~300ms micro-benchmark (RAM GB/s, CPU GFLOPS, Disk MB/s), and calculate local LLM parameter capacity.",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "export_ai_wiki",
+                "description": "Generate an agent-friendly OKF (Open Knowledge Format) Markdown Wiki + llms.txt from the AI ecosystem audit and hardware capacity profile.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["out_dir"],
+                    "properties": {
+                        "out_dir": { "type": "string" },
+                        "deep": { "type": "boolean", "default": false }
+                    }
+                }
             }
         ]
     })
@@ -229,6 +266,21 @@ fn call_tool(params: &Value) -> Result<Value, (i32, String)> {
                     hw.benchmark.cpu_fp32_gflops
                 ),
                 val,
+            )
+        }
+        "export_ai_wiki" => {
+            let out_dir = args
+                .get("out_dir")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing `out_dir`".to_string()))?;
+            let deep = args.get("deep").and_then(|v| v.as_bool()).unwrap_or(false);
+            let bundle = ai::run_audit(deep, &[]);
+            let hw = crate::hardware::probe_hardware_and_capacity();
+            let dir = ai::export_okf_wiki(std::path::Path::new(out_dir), &bundle, Some(&hw))
+                .map_err(|e| (-32000, e.to_string()))?;
+            ok_tool(
+                format!("Exported OKF Agent Wiki + llms.txt to {}", dir.display()),
+                json!({ "out_dir": dir, "files": ["llms.txt", "index.md", "harnesses.md", "doctor.md", "drift.md", "hardware.md", "log.md"] }),
             )
         }
         _ => Err((-32601, format!("Unknown tool: {}", name))),
