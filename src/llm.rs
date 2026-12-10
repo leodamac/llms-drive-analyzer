@@ -7,7 +7,8 @@ use crate::hardware::HardwareReport;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LlmRequest {
@@ -93,6 +94,12 @@ pub fn request_ecosystem_advice(
     };
 
     let mut cmd = Command::new("curl");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.args([
         "-sS",
         "-f",
@@ -100,13 +107,24 @@ pub fn request_ecosystem_advice(
         "45",
         "-H",
         "Content-Type: application/json",
+        "--data-binary",
+        "@-",
     ]);
     if let Some(h) = auth_header {
         cmd.args(["-H", &h]);
     }
-    cmd.args(["-d", &body.to_string(), &url]);
+    cmd.arg(&url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-    let out = cmd.output().context("Failed to execute curl for LLM request")?;
+    let mut child = cmd.spawn().context("Failed to spawn curl for LLM request")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(body.to_string().as_bytes())?;
+    }
+    let out = child
+        .wait_with_output()
+        .context("Failed waiting for curl LLM request")?;
     if !out.status.success() {
         return Err(anyhow!(
             "LLM HTTP request failed: {}",
