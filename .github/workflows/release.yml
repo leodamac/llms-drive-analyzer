@@ -1,9 +1,21 @@
-name: Release
+name: CI & Release
 
 on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "**/*.md"
+      - ".gitignore"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - ".gitignore"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: write
@@ -12,11 +24,35 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
+  ci:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "llms-drive-analyzer-win"
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --verbose
+
+  release:
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Check Cargo version and existing release tag
         id: version
@@ -35,38 +71,16 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "should_release=$shouldRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Setup Node.js
-        if: steps.version.outputs.should_release == 'true'
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build bundled Web & MCP App HTML assets
-        if: steps.version.outputs.should_release == 'true'
-        working-directory: web
-        run: |
-          npm ci
-          node build.mjs
-
       - name: Setup Rust toolchain
         if: steps.version.outputs.should_release == 'true'
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Cargo artifacts
         if: steps.version.outputs.should_release == 'true'
         uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy
-        if: steps.version.outputs.should_release == 'true'
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run tests
-        if: steps.version.outputs.should_release == 'true'
-        run: cargo test --verbose
+        with:
+          shared-key: "llms-drive-analyzer-win"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
         if: steps.version.outputs.should_release == 'true'
@@ -74,11 +88,11 @@ jobs:
 
       - name: Publish GitHub Release
         if: steps.version.outputs.should_release == 'true'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: ${{ steps.version.outputs.tag }}
           generate_release_notes: true
           files: |
-            target/release/drive-analyzer.exe
+            target/release/llms-drive-analyzer.exe
