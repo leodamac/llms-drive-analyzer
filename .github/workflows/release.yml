@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
     paths-ignore:
       - "**/*.md"
       - ".gitignore"
@@ -15,16 +17,27 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: write
+  pull-requests: write
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  semantic-pr:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR Title (Conventional Commits)
+        uses: amannn/action-semantic-pull-request@v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   ci:
+    if: "!startsWith(github.ref, 'refs/tags/')"
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -46,48 +59,43 @@ jobs:
       - name: Run tests
         run: cargo test --verbose
 
-  release:
+  release-plz:
     needs: ci
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run release-plz (Release PR & auto SemVer tag)
+        uses: release-plz/action@v0.5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-assets:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check Cargo version and existing release tag
-        id: version
-        shell: pwsh
-        run: |
-          $toml = Get-Content -Raw Cargo.toml
-          if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
-            throw "Could not determine package version from Cargo.toml"
-          }
-          $ver = $Matches[1]
-          $tag = "v$ver"
-          $existing = git ls-remote --tags origin "refs/tags/$tag"
-          $shouldRelease = if ([string]::IsNullOrWhiteSpace($existing)) { "true" } else { "false" }
-          Write-Host "Cargo version=$ver, tag=$tag, should_release=$shouldRelease"
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "should_release=$shouldRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
       - name: Setup Rust toolchain
-        if: steps.version.outputs.should_release == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo artifacts
-        if: steps.version.outputs.should_release == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "llms-drive-analyzer-win"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
-        if: steps.version.outputs.should_release == 'true'
         run: cargo build --release
 
-      - name: Package OS-agnostic AI Plugin bundle (no binary embedded)
-        if: steps.version.outputs.should_release == 'true'
+      - name: Package OS-agnostic AI Plugin bundle
         shell: pwsh
         run: |
           $stage = "target/release/plugin-stage/llms-drive-analyzer"
@@ -95,14 +103,10 @@ jobs:
           Copy-Item -Recurse -Force "plugin/*" $stage
           Compress-Archive -Path $stage -DestinationPath "target/release/llms-drive-analyzer-plugin.zip" -Force
 
-      - name: Publish GitHub Release
-        if: steps.version.outputs.should_release == 'true'
+      - name: Attach artifacts to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          name: ${{ steps.version.outputs.tag }}
-          generate_release_notes: true
+          tag_name: ${{ github.ref_name }}
           files: |
             target/release/llms-drive-analyzer.exe
             target/release/llms-drive-analyzer-plugin.zip
