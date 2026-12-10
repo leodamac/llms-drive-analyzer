@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
+const UI_HTML: &str = include_str!("../assets/ui.html");
+const UI_RESOURCE_URI: &str = "ui://llms-drive-analyzer/app.html";
+
 pub fn run_mcp_stdio() -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -54,7 +57,7 @@ pub fn handle_json_rpc_line(line: &str) -> Option<String> {
     let result = match method {
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
+            "capabilities": { "tools": {}, "resources": {} },
             "serverInfo": {
                 "name": "llms-drive-analyzer",
                 "version": env!("CARGO_PKG_VERSION")
@@ -63,6 +66,28 @@ pub fn handle_json_rpc_line(line: &str) -> Option<String> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tool_definitions()),
         "tools/call" => call_tool(&params),
+        "resources/list" => Ok(json!({
+            "resources": [{
+                "uri": UI_RESOURCE_URI,
+                "name": "LLMs Drive Analyzer App",
+                "description": "Interactive AI ecosystem, Config Doctor, Drift Diff, and Hardware Capacity dashboard",
+                "mimeType": "text/html;profile=mcp-app"
+            }]
+        })),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+            if uri == UI_RESOURCE_URI {
+                Ok(json!({
+                    "contents": [{
+                        "uri": UI_RESOURCE_URI,
+                        "mimeType": "text/html;profile=mcp-app",
+                        "text": UI_HTML
+                    }]
+                }))
+            } else {
+                Err((-32602, format!("Unknown resource URI: {}", uri)))
+            }
+        }
         _ => Err((-32601, format!("Method not found: {}", method))),
     };
 

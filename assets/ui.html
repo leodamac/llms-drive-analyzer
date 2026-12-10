@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LLMs Drive Analyzer</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc; --card: #ffffff; --border: #cbd5e1; --text: #0f172a; --muted: #475569;
+      --accent: #1d4ed8; --green: #047857; --amber: #b45309; --rose: #be123c;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117; --card: #131822; --border: #2d374a; --text: #f1f5f9; --muted: #9cacc2;
+        --accent: #60a5fa; --green: #34d399; --amber: #fbbf24; --rose: #fb7185;
+      }
+    }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 20px; }
+    .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; }
+    button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+    button.secondary { background: transparent; color: var(--text); border: 1px solid var(--border); }
+    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; }
+    .muted { color: var(--muted); font-size: 0.9em; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.85em; }
+    .err { color: var(--rose); font-weight: 700; }
+    .warn { color: var(--amber); font-weight: 700; }
+    .ok { color: var(--green); font-weight: 700; }
+    pre { white-space: pre-wrap; overflow-x: auto; margin: 6px 0 0; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <strong>LLMs Drive Analyzer</strong>
+    <button onclick="runScan(false)">Scan AI (Normal)</button>
+    <button class="secondary" onclick="runScan(true)">Deep Scan (All Drives)</button>
+    <button class="secondary" onclick="runHardware()">Hardware &amp; Capacity</button>
+    <span id="status" class="muted">Ready</span>
+  </div>
+  <div class="tabs">
+    <button class="secondary" onclick="setTab('artifacts')">Artifacts</button>
+    <button class="secondary" onclick="setTab('doctor')">Config Doctor</button>
+    <button class="secondary" onclick="setTab('drift')">Multi-Harness &amp; Drift</button>
+    <button class="secondary" onclick="setTab('hardware')">Hardware</button>
+  </div>
+  <div id="content" class="muted">Click "Scan AI (Normal)" or "Hardware &amp; Capacity" to start.</div>
+  <script>
+    let audit = null, hw = null, tab = 'artifacts';
+    function setTab(t) { tab = t; render(); }
+    async function runScan(deep) {
+      document.getElementById('status').textContent = deep ? 'Deep scanning...' : 'Scanning...';
+      const r = await fetch('/api/ai/scan', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ deep }) });
+      audit = await r.json();
+      document.getElementById('status').textContent = `Mode: ${audit.scan.mode} | ${audit.scan.total_artifacts} artifacts | ${audit.doctor.errors} errors | ${audit.multi_harness.drifted_count} drifted`;
+      render();
+    }
+    async function runHardware() {
+      document.getElementById('status').textContent = 'Benchmarking hardware...';
+      const r = await fetch('/api/hardware');
+      hw = await r.json();
+      tab = 'hardware';
+      document.getElementById('status').textContent = `${hw.cpu_brand} | RAM ${hw.ram_total_gb.toFixed(1)} GB`;
+      render();
+    }
+    function esc(s) { return String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+    function render() {
+      const el = document.getElementById('content');
+      if (tab === 'hardware') {
+        if (!hw) { el.innerHTML = '<div class="muted">Run Hardware &amp; Capacity first.</div>'; return; }
+        el.innerHTML = `<div class="card"><strong>${esc(hw.cpu_brand)}</strong> (${hw.logical_cores} threads, ${hw.ram_available_gb.toFixed(1)}/${hw.ram_total_gb.toFixed(1)} GB RAM)<br/>
+          <span class="muted">RAM BW: ${hw.benchmark.ram_bandwidth_gb_s.toFixed(1)} GB/s | CPU: ${hw.benchmark.cpu_fp32_gflops.toFixed(1)} GFLOPS | Disk Cold: ${hw.benchmark.disk_cold_read_mb_s?.toFixed(0) ?? 'N/A'} MB/s | Cached: ${hw.benchmark.disk_cached_read_mb_s?.toFixed(0) ?? 'N/A'} MB/s</span></div>` +
+          hw.capacity_matrix.map(c => `<div class="card mono">${c.params_b}B ${c.quant} | total@8k ${c.est_total_gb_8k_ctx} GB | <strong>${esc(c.fit)}</strong> | CPU: ${c.est_cpu_tok_s ?? '-'} tok/s</div>`).join('');
+        return;
+      }
+      if (!audit) { el.innerHTML = '<div class="muted">Run a scan first.</div>'; return; }
+      if (tab === 'artifacts') {
+        el.innerHTML = audit.scan.artifacts.slice(0, 200).map(a => `<div class="card"><strong>${esc(a.canonical_name)}</strong> <span class="muted">${esc(a.harness)} · ${esc(a.kind)} · ${esc(a.scope)} · ~${a.tokens_est} tok</span><div class="mono muted">${esc(a.path)}</div></div>`).join('');
+      } else if (tab === 'doctor') {
+        el.innerHTML = audit.doctor.diagnostics.map(d => `<div class="card"><span class="${d.severity==='Error'?'err':'warn'}">[${esc(d.severity)}]</span> <span class="mono">${esc(d.rule_id)}</span> — ${esc(d.message)}<div class="ok">Fix: ${esc(d.suggested_fix)}</div><div class="mono muted">${esc(d.path)}</div></div>`).join('') || '<div class="ok">No issues found.</div>';
+      } else {
+        el.innerHTML = audit.multi_harness.groups.map(g => `<div class="card"><strong>${esc(g.canonical_name)}</strong> <span class="muted">${esc(g.overlap_kind)} (${esc(g.harnesses.join(', '))})</span><div>${esc(g.recommendation)}</div>${g.unified_diff ? `<pre class="mono">${esc(g.unified_diff)}</pre>` : ''}</div>`).join('') || '<div class="ok">No overlaps or drift.</div>';
+      }
+    }
+  </script>
+</body>
+</html>
