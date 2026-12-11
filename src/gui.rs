@@ -7,6 +7,7 @@ use crate::ai::{
     AiAuditBundle, AiScanProgress, DiagSeverity, OverlapKind,
 };
 use crate::hardware::{probe_hardware_and_capacity, HardwareReport};
+use crate::llm::{request_ecosystem_advice, LlmRequest};
 use crate::updater::{self, ReleaseInfo, UpdateCheckOutcome, UpdateInstallState};
 use anyhow::Result;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
@@ -22,6 +23,7 @@ enum NavPage {
     Doctor,
     Drift,
     Hardware,
+    Advisor,
     Settings,
 }
 
@@ -135,8 +137,17 @@ struct LlmsAnalyzerApp {
     update_check_out: Arc<Mutex<Option<std::result::Result<UpdateCheckOutcome, String>>>>,
     available_update: Option<ReleaseInfo>,
     update_install: Arc<Mutex<UpdateInstallState>>,
+    llm_provider: String,
+    llm_endpoint: String,
+    llm_model: String,
+    llm_api_key: String,
+    llm_goal: String,
+    llm_running: Arc<Mutex<bool>>,
+    llm_ready: Arc<Mutex<Option<std::result::Result<String, String>>>>,
+    llm_advice: Option<String>,
     theme_mode: ThemeMode,
     ui_scale: f32,
+    scan_deep: bool,
     page: NavPage,
     filter: String,
     visible_limit: usize,
@@ -157,8 +168,17 @@ impl Default for LlmsAnalyzerApp {
             update_check_out: Arc::new(Mutex::new(None)),
             available_update: None,
             update_install: Arc::new(Mutex::new(UpdateInstallState::default())),
+            llm_provider: "ollama".to_string(),
+            llm_endpoint: "http://localhost:11434/v1/chat/completions".to_string(),
+            llm_model: "qwen2.5:14b".to_string(),
+            llm_api_key: String::new(),
+            llm_goal: "Fix Config Doctor errors, resolve multi-harness drift safely, and recommend optimal local LLMs for my hardware.".to_string(),
+            llm_running: Arc::new(Mutex::new(false)),
+            llm_ready: Arc::new(Mutex::new(None)),
+            llm_advice: None,
             theme_mode: ThemeMode::System,
             ui_scale: 1.0,
+            scan_deep: false,
             page: NavPage::Artifacts,
             filter: String::new(),
             visible_limit: 150,
@@ -201,6 +221,12 @@ impl LlmsAnalyzerApp {
         if let Some(hw) = self.hw_ready.lock().take() {
             self.hardware = Some(hw);
         }
+        if let Some(res) = self.llm_ready.lock().take() {
+            match res {
+                Ok(text) => self.llm_advice = Some(text),
+                Err(e) => self.banner = Some((format!("LLM request failed: {}", e), true)),
+            }
+        }
         if let Some(res) = self.update_check_out.lock().take() {
             match res {
                 Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
@@ -233,6 +259,37 @@ impl LlmsAnalyzerApp {
         });
     }
 
+    fn start_llm_advice(&mut self) {
+        let Some(bundle) = self.bundle.clone() else {
+            self.banner = Some(("Run an AI scan first before asking the LLM advisor.".to_string(), true));
+            return;
+        };
+        let mut running = self.llm_running.lock();
+        if *running {
+            return;
+        }
+        *running = true;
+        drop(running);
+
+        let hw = self.hardware.clone();
+        let req = LlmRequest {
+            provider: self.llm_provider.clone(),
+            endpoint: self.llm_endpoint.clone(),
+            model: self.llm_model.clone(),
+            api_key: (!self.llm_api_key.trim().is_empty()).then(|| self.llm_api_key.clone()),
+            goal: self.llm_goal.clone(),
+        };
+        let flag = Arc::clone(&self.llm_running);
+        let slot = Arc::clone(&self.llm_ready);
+        std::thread::spawn(move || {
+            let res = request_ecosystem_advice(&bundle, hw.as_ref(), &req)
+                .map(|r| r.advice_markdown)
+                .map_err(|e| e.to_string());
+            *slot.lock() = Some(res);
+            *flag.lock() = false;
+        });
+    }
+
     fn apply_theme_and_scale(&self, ctx: &egui::Context) -> Palette {
         ctx.set_zoom_factor(self.ui_scale);
         match self.theme_mode {
@@ -252,12 +309,13 @@ impl eframe::App for LlmsAnalyzerApp {
 
         let is_scanning = *self.scanning.lock();
         let is_hw_running = *self.hw_running.lock();
+        let is_llm_running = *self.llm_running.lock();
         let inst_ready = self.update_install.lock().ready_to_exit;
         if inst_ready {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if is_scanning || is_hw_running || self.update_install.lock().running {
+        if is_scanning || is_hw_running || is_llm_running || self.update_install.lock().running {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
 
@@ -317,27 +375,24 @@ impl eframe::App for LlmsAnalyzerApp {
                 );
                 ui.add_space(10.0);
 
-                if ui
-                    .add_enabled(
-                        !is_scanning,
-                        egui::Button::new("Scan AI (Normal)").min_size(egui::vec2(194.0, 30.0)),
-                    )
-                    .clicked()
-                {
-                    self.start_scan(false);
-                }
-                if ui
-                    .add_enabled(
-                        !is_scanning,
-                        egui::Button::new("Deep Scan (All Drives)").min_size(egui::vec2(194.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    self.start_scan(true);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.scan_deep, false, "Quick");
+                    ui.selectable_value(&mut self.scan_deep, true, "Deep (All Drives)");
+                });
+                ui.add_space(4.0);
+                let scan_btn = egui::Button::new(
+                    RichText::new(if is_scanning { "Scanning..." } else { "Run AI Scan" })
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .fill(pal.accent)
+                .min_size(egui::vec2(194.0, 32.0));
+                if ui.add_enabled(!is_scanning, scan_btn).clicked() {
+                    self.start_scan(self.scan_deep);
                 }
 
-                ui.add_space(14.0);
-                ui.label(RichText::new("WORKSPACE").small().strong().color(pal.muted));
+                ui.add_space(16.0);
+                ui.label(RichText::new("AUDIT RESULTS").small().strong().color(pal.muted));
                 ui.add_space(4.0);
                 for (p, label) in [
                     (NavPage::Artifacts, format!("Artifacts ({})", art_count)),
@@ -360,36 +415,59 @@ impl eframe::App for LlmsAnalyzerApp {
                     self.page = NavPage::Hardware;
                 }
                 if ui
+                    .selectable_label(self.page == NavPage::Advisor, "AI Advisor (LLM)")
+                    .clicked()
+                {
+                    self.page = NavPage::Advisor;
+                }
+                if ui
                     .selectable_label(self.page == NavPage::Settings, "Settings & Updates")
                     .clicked()
                 {
                     self.page = NavPage::Settings;
                 }
-
-                if is_scanning {
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        let phase = self.scan_progress.phase.lock().clone();
-                        ui.label(RichText::new(phase).small().color(pal.accent).strong());
-                    });
-                    let dirs = self.scan_progress.scanned_dirs.load(Ordering::Relaxed);
-                    let files = self.scan_progress.scanned_files.load(Ordering::Relaxed);
-                    let arts = self.scan_progress.artifacts_found.load(Ordering::Relaxed);
-                    let secs = self.scan_progress.elapsed_secs();
-                    ui.label(
-                        RichText::new(format!("{} dirs | {} files\n{} artifacts | {:.1}s", dirs, files, arts, secs))
-                            .small()
-                            .color(pal.muted),
-                    );
-                }
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            // Top Live Scan Progress Strip (full-width, clean, right where the user looks)
+            if is_scanning {
+                egui::Frame::new()
+                    .fill(pal.card_bg_2)
+                    .stroke(Stroke::new(1.0, pal.accent))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let phase = self.scan_progress.phase.lock().clone();
+                        let dirs = self.scan_progress.scanned_dirs.load(Ordering::Relaxed);
+                        let files = self.scan_progress.scanned_files.load(Ordering::Relaxed);
+                        let arts = self.scan_progress.artifacts_found.load(Ordering::Relaxed);
+                        let secs = self.scan_progress.elapsed_secs();
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(phase).color(pal.accent).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} dirs · {} files · {} artifacts · {:.1}s",
+                                        dirs, files, arts, secs
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(pal.muted),
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.add(egui::ProgressBar::new(0.5).animate(true).desired_height(6.0));
+                    });
+                ui.add_space(10.0);
+            }
             // KPI Summary Strip + Contextual Export Bar
-            if let Some(bundle) = &self.bundle {
+            let is_audit_page =
+                matches!(self.page, NavPage::Artifacts | NavPage::Doctor | NavPage::Drift);
+            if is_audit_page {
+                if let Some(bundle) = &self.bundle {
                 ui.horizontal_wrapped(|ui| {
                     kpi_card(ui, "ARTIFACTS", &bundle.scan.total_artifacts.to_string(), pal.accent, pal);
                     kpi_card(
@@ -469,7 +547,9 @@ impl eframe::App for LlmsAnalyzerApp {
                 ui.add_space(8.0);
             }
 
-            if matches!(self.page, NavPage::Artifacts | NavPage::Doctor | NavPage::Drift) {
+            }
+
+            if is_audit_page && self.bundle.is_some() {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.filter)
@@ -520,6 +600,96 @@ impl eframe::App for LlmsAnalyzerApp {
                         });
                         ui.add_space(8.0);
                         render_hardware(ui, self.hardware.as_ref(), pal);
+                    }
+                    NavPage::Advisor => {
+                        egui::Frame::new()
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new("Connect LLM Advisor").strong().size(15.0));
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Provider:");
+                                    if ui.selectable_label(self.llm_provider == "ollama", "Ollama").clicked() {
+                                        self.llm_provider = "ollama".to_string();
+                                        self.llm_endpoint = "http://localhost:11434/v1/chat/completions".to_string();
+                                        self.llm_model = "qwen2.5:14b".to_string();
+                                    }
+                                    if ui.selectable_label(self.llm_provider == "openai", "OpenAI-compatible").clicked() {
+                                        self.llm_provider = "openai".to_string();
+                                        self.llm_endpoint = "https://api.openai.com/v1/chat/completions".to_string();
+                                        self.llm_model = "gpt-4o-mini".to_string();
+                                    }
+                                    if ui.selectable_label(self.llm_provider == "gemini", "Google Gemini").clicked() {
+                                        self.llm_provider = "gemini".to_string();
+                                        self.llm_endpoint = "https://generativelanguage.googleapis.com/v1beta".to_string();
+                                        self.llm_model = "gemini-2.5-flash".to_string();
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Endpoint:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.llm_endpoint).desired_width(420.0));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Model:   ");
+                                    ui.add(egui::TextEdit::singleline(&mut self.llm_model).desired_width(240.0));
+                                });
+                                if self.llm_provider != "ollama" {
+                                    ui.horizontal(|ui| {
+                                        ui.label("API Key: ");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.llm_api_key)
+                                                .password(true)
+                                                .desired_width(320.0),
+                                        );
+                                    });
+                                }
+                                ui.add_space(6.0);
+                                ui.label("Goal:");
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.llm_goal)
+                                        .desired_rows(2)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(!is_llm_running, egui::Button::new("Analyze with LLM"))
+                                        .clicked()
+                                    {
+                                        self.start_llm_advice();
+                                    }
+                                    if is_llm_running {
+                                        ui.spinner();
+                                        ui.label(RichText::new("Waiting for LLM response...").color(pal.accent));
+                                    }
+                                    if let Some(adv) = &self.llm_advice {
+                                        if ui.small_button("Copy Advice").clicked() {
+                                            ui.ctx().copy_text(adv.clone());
+                                            self.banner = Some(("Copied LLM advice to clipboard.".to_string(), false));
+                                        }
+                                    }
+                                });
+                            });
+
+                        if let Some(adv) = &self.llm_advice {
+                            ui.add_space(10.0);
+                            egui::Frame::new()
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(RichText::new("LLM Recommendations").strong());
+                                    ui.add_space(4.0);
+                                    ui.label(adv);
+                                });
+                        }
                     }
                     NavPage::Settings => {
                         egui::Frame::new()
@@ -577,6 +747,7 @@ impl eframe::App for LlmsAnalyzerApp {
         if let Some(rel) = self.available_update.clone() {
             let mut close_modal = false;
             egui::Window::new(format!("Update Available: v{}", rel.version))
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
@@ -626,7 +797,15 @@ fn render_artifacts(
     pal: Palette,
 ) {
     let Some(bundle) = bundle else {
-        ui.label(RichText::new("Click 'Scan AI (Normal)' or 'Deep Scan (All Drives)' to start.").color(pal.muted));
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("No AI audit results yet").strong().size(16.0));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Use 'Run AI Scan' in the sidebar to discover harnesses, MCPs, skills, rules, and drift.")
+                    .color(pal.muted),
+            );
+        });
         return;
     };
     let mut matched = 0usize;
@@ -652,21 +831,29 @@ fn render_artifacts(
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(RichText::new(&a.canonical_name).strong());
-                    ui.label(RichText::new(a.harness.as_str()).color(pal.accent).small());
-                    ui.label(RichText::new(a.kind.as_str()).color(pal.purple).small());
-                    ui.label(RichText::new(a.scope.as_str()).color(pal.green).small());
-                    if a.is_symlink {
-                        ui.label(RichText::new("[SYMLINK]").color(pal.amber).small());
-                    }
-                    ui.label(RichText::new(format!("~{} tok", a.tokens_est)).color(pal.muted).small());
-                    if ui.small_button("Open").clicked() {
-                        open_in_file_manager(&a.path);
-                    }
-                    if ui.small_button("Copy Path").clicked() {
-                        ui.ctx().copy_text(a.path.clone());
-                    }
+                    let sym = if a.is_symlink { " · SYMLINK" } else { "" };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} · {} · ~{} tok{}",
+                            a.harness.as_str(),
+                            a.kind.as_str(),
+                            a.scope.as_str(),
+                            a.tokens_est,
+                            sym
+                        ))
+                        .small()
+                        .color(pal.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Copy Path").clicked() {
+                            ui.ctx().copy_text(a.path.clone());
+                        }
+                        if ui.small_button("Open").clicked() {
+                            open_in_file_manager(&a.path);
+                        }
+                    });
                 });
                 ui.label(RichText::new(&a.path).monospace().small().color(pal.muted));
             });
@@ -897,11 +1084,14 @@ fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, accent: Color32, pal: P
     egui::Frame::new()
         .fill(pal.card_bg)
         .stroke(Stroke::new(1.0, pal.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            ui.set_min_width(110.0);
-            ui.label(RichText::new(label).small().color(pal.muted));
-            ui.label(RichText::new(value).strong().size(18.0).color(accent));
+            ui.vertical(|ui| {
+                ui.set_min_width(115.0);
+                ui.label(RichText::new(label).small().color(pal.muted));
+                ui.add_space(2.0);
+                ui.label(RichText::new(value).strong().size(20.0).color(accent));
+            });
         });
 }

@@ -5,7 +5,7 @@ fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
-        let ver = env!("CARGO_PKG_VERSION");
+        let ver = option_env!("APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
         res.set("ProductName", "LLMs Drive Analyzer");
         res.set(
             "FileDescription",
