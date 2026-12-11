@@ -137,6 +137,7 @@ struct LlmsAnalyzerApp {
     update_install: Arc<Mutex<UpdateInstallState>>,
     theme_mode: ThemeMode,
     ui_scale: f32,
+    scan_deep: bool,
     page: NavPage,
     filter: String,
     visible_limit: usize,
@@ -159,6 +160,7 @@ impl Default for LlmsAnalyzerApp {
             update_install: Arc::new(Mutex::new(UpdateInstallState::default())),
             theme_mode: ThemeMode::System,
             ui_scale: 1.0,
+            scan_deep: false,
             page: NavPage::Artifacts,
             filter: String::new(),
             visible_limit: 150,
@@ -317,27 +319,24 @@ impl eframe::App for LlmsAnalyzerApp {
                 );
                 ui.add_space(10.0);
 
-                if ui
-                    .add_enabled(
-                        !is_scanning,
-                        egui::Button::new("Scan AI (Normal)").min_size(egui::vec2(194.0, 30.0)),
-                    )
-                    .clicked()
-                {
-                    self.start_scan(false);
-                }
-                if ui
-                    .add_enabled(
-                        !is_scanning,
-                        egui::Button::new("Deep Scan (All Drives)").min_size(egui::vec2(194.0, 28.0)),
-                    )
-                    .clicked()
-                {
-                    self.start_scan(true);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.scan_deep, false, "Quick");
+                    ui.selectable_value(&mut self.scan_deep, true, "Deep (All Drives)");
+                });
+                ui.add_space(4.0);
+                let scan_btn = egui::Button::new(
+                    RichText::new(if is_scanning { "Scanning..." } else { "Run AI Scan" })
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .fill(pal.accent)
+                .min_size(egui::vec2(194.0, 32.0));
+                if ui.add_enabled(!is_scanning, scan_btn).clicked() {
+                    self.start_scan(self.scan_deep);
                 }
 
-                ui.add_space(14.0);
-                ui.label(RichText::new("WORKSPACE").small().strong().color(pal.muted));
+                ui.add_space(16.0);
+                ui.label(RichText::new("AUDIT RESULTS").small().strong().color(pal.muted));
                 ui.add_space(4.0);
                 for (p, label) in [
                     (NavPage::Artifacts, format!("Artifacts ({})", art_count)),
@@ -365,29 +364,43 @@ impl eframe::App for LlmsAnalyzerApp {
                 {
                     self.page = NavPage::Settings;
                 }
-
-                if is_scanning {
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        let phase = self.scan_progress.phase.lock().clone();
-                        ui.label(RichText::new(phase).small().color(pal.accent).strong());
-                    });
-                    let dirs = self.scan_progress.scanned_dirs.load(Ordering::Relaxed);
-                    let files = self.scan_progress.scanned_files.load(Ordering::Relaxed);
-                    let arts = self.scan_progress.artifacts_found.load(Ordering::Relaxed);
-                    let secs = self.scan_progress.elapsed_secs();
-                    ui.label(
-                        RichText::new(format!("{} dirs | {} files\n{} artifacts | {:.1}s", dirs, files, arts, secs))
-                            .small()
-                            .color(pal.muted),
-                    );
-                }
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            // Top Live Scan Progress Strip (full-width, clean, right where the user looks)
+            if is_scanning {
+                egui::Frame::new()
+                    .fill(pal.card_bg_2)
+                    .stroke(Stroke::new(1.0, pal.accent))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let phase = self.scan_progress.phase.lock().clone();
+                        let dirs = self.scan_progress.scanned_dirs.load(Ordering::Relaxed);
+                        let files = self.scan_progress.scanned_files.load(Ordering::Relaxed);
+                        let arts = self.scan_progress.artifacts_found.load(Ordering::Relaxed);
+                        let secs = self.scan_progress.elapsed_secs();
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(phase).color(pal.accent).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} dirs · {} files · {} artifacts · {:.1}s",
+                                        dirs, files, arts, secs
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(pal.muted),
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.add(egui::ProgressBar::new(0.5).animate(true).desired_height(6.0));
+                    });
+                ui.add_space(10.0);
+            }
             // KPI Summary Strip + Contextual Export Bar
             if let Some(bundle) = &self.bundle {
                 ui.horizontal_wrapped(|ui| {
@@ -577,6 +590,7 @@ impl eframe::App for LlmsAnalyzerApp {
         if let Some(rel) = self.available_update.clone() {
             let mut close_modal = false;
             egui::Window::new(format!("Update Available: v{}", rel.version))
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
@@ -652,7 +666,7 @@ fn render_artifacts(
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(RichText::new(&a.canonical_name).strong());
                     ui.label(RichText::new(a.harness.as_str()).color(pal.accent).small());
                     ui.label(RichText::new(a.kind.as_str()).color(pal.purple).small());
@@ -661,12 +675,14 @@ fn render_artifacts(
                         ui.label(RichText::new("[SYMLINK]").color(pal.amber).small());
                     }
                     ui.label(RichText::new(format!("~{} tok", a.tokens_est)).color(pal.muted).small());
-                    if ui.small_button("Open").clicked() {
-                        open_in_file_manager(&a.path);
-                    }
-                    if ui.small_button("Copy Path").clicked() {
-                        ui.ctx().copy_text(a.path.clone());
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Copy Path").clicked() {
+                            ui.ctx().copy_text(a.path.clone());
+                        }
+                        if ui.small_button("Open").clicked() {
+                            open_in_file_manager(&a.path);
+                        }
+                    });
                 });
                 ui.label(RichText::new(&a.path).monospace().small().color(pal.muted));
             });
@@ -897,11 +913,14 @@ fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, accent: Color32, pal: P
     egui::Frame::new()
         .fill(pal.card_bg)
         .stroke(Stroke::new(1.0, pal.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            ui.set_min_width(110.0);
-            ui.label(RichText::new(label).small().color(pal.muted));
-            ui.label(RichText::new(value).strong().size(18.0).color(accent));
+            ui.vertical(|ui| {
+                ui.set_min_width(115.0);
+                ui.label(RichText::new(label).small().color(pal.muted));
+                ui.add_space(2.0);
+                ui.label(RichText::new(value).strong().size(20.0).color(accent));
+            });
         });
 }
