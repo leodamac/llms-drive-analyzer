@@ -63,8 +63,18 @@ pub struct MultiHarnessReport {
     pub groups: Vec<OverlapGroup>,
 }
 
+const MAX_DIFF_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Computes a git-style unified diff + structured lines between two text files using `similar`.
 pub fn compute_file_diff(path_a: &str, path_b: &str) -> Result<(String, Vec<DiffLine>)> {
+    for p in [path_a, path_b] {
+        let len = fs::metadata(p)
+            .with_context(|| format!("Failed reading metadata for {}", p))?
+            .len();
+        if len > MAX_DIFF_BYTES {
+            anyhow::bail!("File {} ({} bytes) exceeds 2 MiB diff limit", p, len);
+        }
+    }
     let text_a = fs::read_to_string(path_a)
         .with_context(|| format!("Failed reading {}", path_a))?;
     let text_b = fs::read_to_string(path_b)
@@ -232,18 +242,33 @@ pub fn analyze_multi_harness(artifacts: &[AiArtifact]) -> MultiHarnessReport {
 }
 
 /// Safely toggles a plugin's `enabled` state in Antigravity's `config.json`.
-pub fn toggle_antigravity_plugin(config_json_path: &Path, plugin_dir_name: &str, enabled: bool) -> Result<()> {
+/// Fails fast if an existing `config.json` contains invalid JSON (never silently wipes user config)
+/// and writes atomically via a sibling `.tmp` file.
+pub fn toggle_antigravity_plugin(
+    config_json_path: &Path,
+    plugin_dir_name: &str,
+    enabled: bool,
+) -> Result<()> {
     let mut root: Value = if config_json_path.exists() {
-        let text = fs::read_to_string(config_json_path)?;
-        serde_json::from_str(&text).unwrap_or_else(|_| json!({}))
+        let text = fs::read_to_string(config_json_path)
+            .with_context(|| format!("Failed reading {}", config_json_path.display()))?;
+        if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&text).with_context(|| {
+                format!(
+                    "Refusing to overwrite malformed JSON in {}",
+                    config_json_path.display()
+                )
+            })?
+        }
     } else {
         json!({})
     };
 
-    if !root.is_object() {
-        root = json!({});
-    }
-    let obj = root.as_object_mut().unwrap();
+    let obj = root
+        .as_object_mut()
+        .context("Top-level config.json must be a JSON object")?;
     let plugins = obj
         .entry("plugins")
         .or_insert_with(|| json!({}))
@@ -255,7 +280,9 @@ pub fn toggle_antigravity_plugin(config_json_path: &Path, plugin_dir_name: &str,
     if let Some(parent) = config_json_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(config_json_path, serde_json::to_string_pretty(&root)?)?;
+    let tmp_path = config_json_path.with_extension("json.tmp");
+    fs::write(&tmp_path, serde_json::to_string_pretty(&root)?)?;
+    fs::rename(&tmp_path, config_json_path)?;
     Ok(())
 }
 

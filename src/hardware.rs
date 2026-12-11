@@ -8,7 +8,42 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use sysinfo::System;
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+
+#[cfg(windows)]
+fn hide_console_window(cmd: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
+struct AlignedBuf {
+    ptr: *mut u8,
+    layout: std::alloc::Layout,
+}
+
+impl AlignedBuf {
+    fn new(size: usize, align: usize) -> Option<Self> {
+        let layout = std::alloc::Layout::from_size_align(size, align).ok()?;
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        (!ptr.is_null()).then_some(Self { ptr, layout })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuInfo {
@@ -60,18 +95,23 @@ pub struct HardwareReport {
 }
 
 pub fn probe_hardware_and_capacity() -> HardwareReport {
-    let mut sys = System::new_all().expect("Failed to initialize sysinfo::System");
-    sys.refresh_all();
-
-    let cpu_brand = sys
-        .cpus()
-        .first()
-        .map(|c| c.brand().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Unknown CPU".to_string());
-    let logical_cores = sys.cpus().len().max(1);
-    let ram_total_gb = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
-    let ram_available_gb = sys.available_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let refresh = RefreshKind::nothing()
+        .with_cpu(CpuRefreshKind::nothing())
+        .with_memory(MemoryRefreshKind::everything());
+    let (cpu_brand, logical_cores, ram_total_gb, ram_available_gb) =
+        match System::new_with_specifics(refresh) {
+            Ok(sys) => (
+                sys.cpus()
+                    .first()
+                    .map(|c| c.brand().trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Unknown CPU".to_string()),
+                sys.cpus().len().max(1),
+                sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0),
+                sys.available_memory() as f64 / (1024.0 * 1024.0 * 1024.0),
+            ),
+            Err(_) => ("Unknown CPU".to_string(), 1, 0.0, 0.0),
+        };
 
     let gpus = detect_gpus(ram_total_gb);
     let benchmark = run_microbenchmark();
@@ -106,13 +146,11 @@ pub fn probe_hardware_and_capacity() -> HardwareReport {
 fn detect_gpus(ram_total_gb: f64) -> Vec<GpuInfo> {
     let mut gpus = Vec::new();
 
-    // 1. NVIDIA via nvidia-smi (Windows & Linux, exact dedicated VRAM in MiB)
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total,memory.free",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
+    if let Ok(out) = hide_console_window(Command::new("nvidia-smi").args([
+        "--query-gpu=name,memory.total,memory.free",
+        "--format=csv,noheader,nounits",
+    ]))
+    .output()
     {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -131,10 +169,9 @@ fn detect_gpus(ram_total_gb: f64) -> Vec<GpuInfo> {
         }
     }
 
-    // 2. AMD ROCm via rocm-smi (Linux & Windows ROCm)
-    if let Ok(out) = Command::new("rocm-smi")
-        .args(["--showmeminfo", "vram", "--csv"])
-        .output()
+    if let Ok(out) =
+        hide_console_window(Command::new("rocm-smi").args(["--showmeminfo", "vram", "--csv"]))
+            .output()
     {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -188,16 +225,14 @@ fn detect_gpus(ram_total_gb: f64) -> Vec<GpuInfo> {
         }
     }
 
-    // 4. Windows 64-bit VRAM via Display Adapter Registry (`qwMemorySize`), avoiding the 4GB uint32 cap of Win32_VideoController.AdapterRAM
     #[cfg(windows)]
     if gpus.is_empty() {
-        if let Ok(out) = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | ForEach-Object { if ($_.DriverDesc -and $_.'HardwareInformation.qwMemorySize') { \"$($_.DriverDesc)|$($_.'HardwareInformation.qwMemorySize')\" } }",
-            ])
-            .output()
+        if let Ok(out) = hide_console_window(Command::new("powershell").args([
+            "-NoProfile",
+            "-Command",
+            "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | ForEach-Object { if ($_.DriverDesc -and $_.'HardwareInformation.qwMemorySize') { \"$($_.DriverDesc)|$($_.'HardwareInformation.qwMemorySize')\" } }",
+        ]))
+        .output()
         {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -321,12 +356,8 @@ fn measure_disk_cold_and_cached_mb_s() -> (Option<f64>, Option<f64>) {
             opts.custom_flags(FILE_FLAG_NO_BUFFERING);
         }
         let mut file = opts.open(&tmp).ok()?;
-        let layout = std::alloc::Layout::from_size_align(CHUNK, ALIGN).ok()?;
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        if ptr.is_null() {
-            return None;
-        }
-        let buf = unsafe { std::slice::from_raw_parts_mut(ptr, CHUNK) };
+        let mut aligned = AlignedBuf::new(CHUNK, ALIGN)?;
+        let buf = aligned.as_mut_slice();
         let t0 = Instant::now();
         let mut read_total = 0usize;
         while read_total < TOTAL {
@@ -340,7 +371,6 @@ fn measure_disk_cold_and_cached_mb_s() -> (Option<f64>, Option<f64>) {
             }
         }
         let secs = t0.elapsed().as_secs_f64().max(1e-6);
-        unsafe { std::alloc::dealloc(ptr, layout) };
         (read_total > 0).then(|| (read_total as f64 / (1024.0 * 1024.0)) / secs)
     })();
 

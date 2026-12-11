@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub fn run_server(port: u16) -> Result<()> {
     let addr = format!("127.0.0.1:{}", port);
@@ -24,6 +25,7 @@ pub fn run_server(port: u16) -> Result<()> {
 
 const UI_HTML: &str = include_str!("../assets/ui.html");
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HEADER_LINES: usize = 64;
 
 fn percent_decode(s: &str) -> String {
     let mut bytes = Vec::with_capacity(s.len());
@@ -73,6 +75,8 @@ fn send_json<T: Serialize>(stream: &mut TcpStream, status: &str, payload: &T) ->
 }
 
 fn handle_client(mut stream: TcpStream) -> Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -88,7 +92,16 @@ fn handle_client(mut stream: TcpStream) -> Result<()> {
     let query = parse_query(query_str);
 
     let mut content_len = 0usize;
+    let mut header_count = 0usize;
     loop {
+        header_count += 1;
+        if header_count > MAX_HEADER_LINES {
+            return send_json(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                &json!({ "error": "Too many HTTP headers" }),
+            );
+        }
         let mut line = String::new();
         reader.read_line(&mut line)?;
         if line == "\r\n" || line == "\n" || line.is_empty() {
