@@ -42,7 +42,7 @@ if ([string]::IsNullOrWhiteSpace($addPath) -or $addPath -match '^[Yy]') {
     }
 }
 
-# Helper: safe JSON merge with .bak backup
+# Helper: safe JSON merge with .bak backup (compatible with Windows PowerShell 5.1 and PowerShell 7+)
 function Merge-McpJson {
     param(
         [string]$FilePath,
@@ -52,19 +52,19 @@ function Merge-McpJson {
     $parent = Split-Path -Parent $FilePath
     New-Item -ItemType Directory -Force -Path $parent | Out-Null
 
-    $root = @{}
+    $root = [PSCustomObject]@{}
     if (Test-Path $FilePath) {
         Copy-Item -Force $FilePath "$FilePath.bak"
         $raw = Get-Content -Raw $FilePath
         if (-not [string]::IsNullOrWhiteSpace($raw)) {
-            $parsed = $raw | ConvertFrom-Json -AsHashtable
-            if ($parsed -is [hashtable]) { $root = $parsed }
+            $parsed = $raw | ConvertFrom-Json
+            if ($null -ne $parsed) { $root = $parsed }
         }
     }
-    if (-not $root.ContainsKey($RootKey) -or -not ($root[$RootKey] -is [hashtable])) {
-        $root[$RootKey] = @{}
+    if (-not ($root.PSObject.Properties.Name -contains $RootKey) -or $null -eq $root.$RootKey) {
+        $root | Add-Member -NotePropertyName $RootKey -NotePropertyValue ([PSCustomObject]@{}) -Force
     }
-    $root[$RootKey]["llms-drive-analyzer"] = $ServerEntry
+    $root.$RootKey | Add-Member -NotePropertyName "llms-drive-analyzer" -NotePropertyValue ([PSCustomObject]$ServerEntry) -Force
     $root | ConvertTo-Json -Depth 10 | Set-Content -Path $FilePath -Encoding utf8
     Write-Host "[OK] Updated $FilePath (backup at .bak)" -ForegroundColor Green
 }
