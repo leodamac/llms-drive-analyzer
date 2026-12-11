@@ -7,6 +7,7 @@ use crate::ai::{
     AiAuditBundle, AiScanProgress, DiagSeverity, OverlapKind,
 };
 use crate::hardware::{probe_hardware_and_capacity, HardwareReport};
+use crate::llm::{request_ecosystem_advice, LlmRequest};
 use crate::updater::{self, ReleaseInfo, UpdateCheckOutcome, UpdateInstallState};
 use anyhow::Result;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
@@ -22,6 +23,7 @@ enum NavPage {
     Doctor,
     Drift,
     Hardware,
+    Advisor,
     Settings,
 }
 
@@ -135,6 +137,14 @@ struct LlmsAnalyzerApp {
     update_check_out: Arc<Mutex<Option<std::result::Result<UpdateCheckOutcome, String>>>>,
     available_update: Option<ReleaseInfo>,
     update_install: Arc<Mutex<UpdateInstallState>>,
+    llm_provider: String,
+    llm_endpoint: String,
+    llm_model: String,
+    llm_api_key: String,
+    llm_goal: String,
+    llm_running: Arc<Mutex<bool>>,
+    llm_ready: Arc<Mutex<Option<std::result::Result<String, String>>>>,
+    llm_advice: Option<String>,
     theme_mode: ThemeMode,
     ui_scale: f32,
     scan_deep: bool,
@@ -158,6 +168,14 @@ impl Default for LlmsAnalyzerApp {
             update_check_out: Arc::new(Mutex::new(None)),
             available_update: None,
             update_install: Arc::new(Mutex::new(UpdateInstallState::default())),
+            llm_provider: "ollama".to_string(),
+            llm_endpoint: "http://localhost:11434/v1/chat/completions".to_string(),
+            llm_model: "qwen2.5:14b".to_string(),
+            llm_api_key: String::new(),
+            llm_goal: "Fix Config Doctor errors, resolve multi-harness drift safely, and recommend optimal local LLMs for my hardware.".to_string(),
+            llm_running: Arc::new(Mutex::new(false)),
+            llm_ready: Arc::new(Mutex::new(None)),
+            llm_advice: None,
             theme_mode: ThemeMode::System,
             ui_scale: 1.0,
             scan_deep: false,
@@ -203,6 +221,12 @@ impl LlmsAnalyzerApp {
         if let Some(hw) = self.hw_ready.lock().take() {
             self.hardware = Some(hw);
         }
+        if let Some(res) = self.llm_ready.lock().take() {
+            match res {
+                Ok(text) => self.llm_advice = Some(text),
+                Err(e) => self.banner = Some((format!("LLM request failed: {}", e), true)),
+            }
+        }
         if let Some(res) = self.update_check_out.lock().take() {
             match res {
                 Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
@@ -235,6 +259,37 @@ impl LlmsAnalyzerApp {
         });
     }
 
+    fn start_llm_advice(&mut self) {
+        let Some(bundle) = self.bundle.clone() else {
+            self.banner = Some(("Run an AI scan first before asking the LLM advisor.".to_string(), true));
+            return;
+        };
+        let mut running = self.llm_running.lock();
+        if *running {
+            return;
+        }
+        *running = true;
+        drop(running);
+
+        let hw = self.hardware.clone();
+        let req = LlmRequest {
+            provider: self.llm_provider.clone(),
+            endpoint: self.llm_endpoint.clone(),
+            model: self.llm_model.clone(),
+            api_key: (!self.llm_api_key.trim().is_empty()).then(|| self.llm_api_key.clone()),
+            goal: self.llm_goal.clone(),
+        };
+        let flag = Arc::clone(&self.llm_running);
+        let slot = Arc::clone(&self.llm_ready);
+        std::thread::spawn(move || {
+            let res = request_ecosystem_advice(&bundle, hw.as_ref(), &req)
+                .map(|r| r.advice_markdown)
+                .map_err(|e| e.to_string());
+            *slot.lock() = Some(res);
+            *flag.lock() = false;
+        });
+    }
+
     fn apply_theme_and_scale(&self, ctx: &egui::Context) -> Palette {
         ctx.set_zoom_factor(self.ui_scale);
         match self.theme_mode {
@@ -254,12 +309,13 @@ impl eframe::App for LlmsAnalyzerApp {
 
         let is_scanning = *self.scanning.lock();
         let is_hw_running = *self.hw_running.lock();
+        let is_llm_running = *self.llm_running.lock();
         let inst_ready = self.update_install.lock().ready_to_exit;
         if inst_ready {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if is_scanning || is_hw_running || self.update_install.lock().running {
+        if is_scanning || is_hw_running || is_llm_running || self.update_install.lock().running {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
 
@@ -357,6 +413,12 @@ impl eframe::App for LlmsAnalyzerApp {
                     .clicked()
                 {
                     self.page = NavPage::Hardware;
+                }
+                if ui
+                    .selectable_label(self.page == NavPage::Advisor, "AI Advisor (LLM)")
+                    .clicked()
+                {
+                    self.page = NavPage::Advisor;
                 }
                 if ui
                     .selectable_label(self.page == NavPage::Settings, "Settings & Updates")
@@ -538,6 +600,96 @@ impl eframe::App for LlmsAnalyzerApp {
                         });
                         ui.add_space(8.0);
                         render_hardware(ui, self.hardware.as_ref(), pal);
+                    }
+                    NavPage::Advisor => {
+                        egui::Frame::new()
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new("Connect LLM Advisor").strong().size(15.0));
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Provider:");
+                                    if ui.selectable_label(self.llm_provider == "ollama", "Ollama").clicked() {
+                                        self.llm_provider = "ollama".to_string();
+                                        self.llm_endpoint = "http://localhost:11434/v1/chat/completions".to_string();
+                                        self.llm_model = "qwen2.5:14b".to_string();
+                                    }
+                                    if ui.selectable_label(self.llm_provider == "openai", "OpenAI-compatible").clicked() {
+                                        self.llm_provider = "openai".to_string();
+                                        self.llm_endpoint = "https://api.openai.com/v1/chat/completions".to_string();
+                                        self.llm_model = "gpt-4o-mini".to_string();
+                                    }
+                                    if ui.selectable_label(self.llm_provider == "gemini", "Google Gemini").clicked() {
+                                        self.llm_provider = "gemini".to_string();
+                                        self.llm_endpoint = "https://generativelanguage.googleapis.com/v1beta".to_string();
+                                        self.llm_model = "gemini-2.5-flash".to_string();
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Endpoint:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.llm_endpoint).desired_width(420.0));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Model:   ");
+                                    ui.add(egui::TextEdit::singleline(&mut self.llm_model).desired_width(240.0));
+                                });
+                                if self.llm_provider != "ollama" {
+                                    ui.horizontal(|ui| {
+                                        ui.label("API Key: ");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.llm_api_key)
+                                                .password(true)
+                                                .desired_width(320.0),
+                                        );
+                                    });
+                                }
+                                ui.add_space(6.0);
+                                ui.label("Goal:");
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.llm_goal)
+                                        .desired_rows(2)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(!is_llm_running, egui::Button::new("Analyze with LLM"))
+                                        .clicked()
+                                    {
+                                        self.start_llm_advice();
+                                    }
+                                    if is_llm_running {
+                                        ui.spinner();
+                                        ui.label(RichText::new("Waiting for LLM response...").color(pal.accent));
+                                    }
+                                    if let Some(adv) = &self.llm_advice {
+                                        if ui.small_button("Copy Advice").clicked() {
+                                            ui.ctx().copy_text(adv.clone());
+                                            self.banner = Some(("Copied LLM advice to clipboard.".to_string(), false));
+                                        }
+                                    }
+                                });
+                            });
+
+                        if let Some(adv) = &self.llm_advice {
+                            ui.add_space(10.0);
+                            egui::Frame::new()
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(RichText::new("LLM Recommendations").strong());
+                                    ui.add_space(4.0);
+                                    ui.label(adv);
+                                });
+                        }
                     }
                     NavPage::Settings => {
                         egui::Frame::new()
