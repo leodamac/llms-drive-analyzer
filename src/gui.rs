@@ -17,6 +17,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavPage {
+    Artifacts,
+    Doctor,
+    Drift,
+    Hardware,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThemeMode {
     System,
     Dark,
@@ -128,7 +137,7 @@ struct LlmsAnalyzerApp {
     update_install: Arc<Mutex<UpdateInstallState>>,
     theme_mode: ThemeMode,
     ui_scale: f32,
-    subtab: usize,
+    page: NavPage,
     filter: String,
     visible_limit: usize,
     banner: Option<(String, bool)>,
@@ -150,7 +159,7 @@ impl Default for LlmsAnalyzerApp {
             update_install: Arc::new(Mutex::new(UpdateInstallState::default())),
             theme_mode: ThemeMode::System,
             ui_scale: 1.0,
-            subtab: 0,
+            page: NavPage::Artifacts,
             filter: String::new(),
             visible_limit: 150,
             banner: None,
@@ -252,185 +261,235 @@ impl eframe::App for LlmsAnalyzerApp {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            if let Some((msg, is_err)) = &self.banner {
-                let color = if *is_err { pal.rose } else { pal.green };
-                ui.label(RichText::new(msg).color(color).strong());
-                ui.add_space(6.0);
-            }
-
-            egui::Frame::new()
-                .fill(pal.card_bg)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("LLMs Drive Analyzer").strong().size(18.0));
-                        ui.add_space(10.0);
-                        if ui
-                            .add_enabled(!is_scanning, egui::Button::new("Scan AI (Normal)"))
-                            .clicked()
-                        {
-                            self.start_scan(false);
-                        }
-                        if ui
-                            .add_enabled(!is_scanning, egui::Button::new("Deep Scan (All Drives)"))
-                            .clicked()
-                        {
-                            self.start_scan(true);
-                        }
-                        if ui.button("Check Update").clicked() {
-                            self.start_update_check();
-                        }
-                        if let Some(bundle) = &self.bundle {
-                            if ui.button("Copy Result").clicked() {
-                                let md = render_summary_markdown(bundle, self.hardware.as_ref());
-                                ui.ctx().copy_text(md);
-                                self.banner = Some(("Copied audit summary (Markdown) to clipboard.".to_string(), false));
-                            }
-                            if ui.button("Export Agent Wiki (OKF)").clicked() {
-                                let out_dir = dirs::data_local_dir()
-                                    .unwrap_or_else(std::env::temp_dir)
-                                    .join("llms-drive-analyzer")
-                                    .join("ai-wiki");
-                                match export_okf_wiki(&out_dir, bundle, self.hardware.as_ref()) {
-                                    Ok(p) => {
-                                        let p_str = p.to_string_lossy().into_owned();
-                                        ui.ctx().copy_text(p_str.clone());
-                                        self.banner = Some((format!("Exported OKF Wiki to {} (path copied)", p_str), false));
-                                    }
-                                    Err(e) => {
-                                        self.banner = Some((format!("Wiki export failed: {}", e), true));
-                                    }
+        if let Some((msg, is_err)) = self.banner.clone() {
+            let mut dismiss = false;
+            egui::Area::new(ui.make_persistent_id("status_toast"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(pal.card_bg_2)
+                        .stroke(Stroke::new(1.0, if is_err { pal.rose } else { pal.green }))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let color = if is_err { pal.rose } else { pal.green };
+                                ui.label(RichText::new(&msg).color(color).strong());
+                                if ui.small_button("Dismiss").clicked() {
+                                    dismiss = true;
                                 }
-                            }
-                        }
-
-                        ui.add_space(12.0);
-                        // Accessibility & OS Appearance controls
-                        egui::ComboBox::from_id_salt("theme_selector")
-                            .selected_text(match self.theme_mode {
-                                ThemeMode::System => "Theme: OS",
-                                ThemeMode::Dark => "Theme: Dark",
-                                ThemeMode::Light => "Theme: Light",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.theme_mode, ThemeMode::System, "OS System");
-                                ui.selectable_value(&mut self.theme_mode, ThemeMode::Dark, "Dark");
-                                ui.selectable_value(&mut self.theme_mode, ThemeMode::Light, "Light");
                             });
-                        if ui.small_button("A-").clicked() {
-                            self.ui_scale = (self.ui_scale - 0.1).clamp(0.85, 1.5);
-                        }
-                        ui.label(
-                            RichText::new(format!("{}%", (self.ui_scale * 100.0).round() as i32))
-                                .small()
-                                .color(pal.muted),
-                        );
-                        if ui.small_button("A+").clicked() {
-                            self.ui_scale = (self.ui_scale + 0.1).clamp(0.85, 1.5);
-                        }
-                    });
-
-                    if is_scanning {
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spinner();
-                            let phase = self.scan_progress.phase.lock().clone();
-                            let dirs = self.scan_progress.scanned_dirs.load(Ordering::Relaxed);
-                            let files = self.scan_progress.scanned_files.load(Ordering::Relaxed);
-                            let arts = self.scan_progress.artifacts_found.load(Ordering::Relaxed);
-                            let secs = self.scan_progress.elapsed_secs();
-                            ui.label(
-                                RichText::new(format!(
-                                    "[{}] {} dirs | {} files | {} artifacts | {:.1}s",
-                                    phase, dirs, files, arts, secs
-                                ))
-                                .color(pal.accent)
-                                .strong(),
-                            );
                         });
-                    }
-
-                    if let Some(bundle) = &self.bundle {
-                        let rep = &bundle.scan;
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Mode: {} | Artifacts: {} | Est. Tokens: {} | Time: {:.2}s",
-                                rep.mode, rep.total_artifacts, rep.total_tokens_est, rep.scan_seconds
-                            ))
-                            .color(pal.muted),
-                        );
-
-                        if rep.offer_deep_scan && !is_scanning {
-                            ui.add_space(8.0);
-                            egui::Frame::new()
-                                .fill(pal.card_bg_2)
-                                .stroke(Stroke::new(1.0, pal.accent))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(egui::Margin::same(8))
-                                .show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(
-                                                "Normal scan complete. Search non-standard locations across all drives?",
-                                            )
-                                            .color(pal.accent),
-                                        );
-                                        if ui.button("Run Deep Scan Now").clicked() {
-                                            self.start_scan(true);
-                                        }
-                                    });
-                                });
-                        }
-                    }
                 });
+            if dismiss {
+                self.banner = None;
+            }
+        }
 
-            ui.add_space(10.0);
+        let art_count = self.bundle.as_ref().map(|b| b.scan.total_artifacts).unwrap_or(0);
+        let doc_errors = self.bundle.as_ref().map(|b| b.doctor.errors).unwrap_or(0);
+        let doc_total = self
+            .bundle
+            .as_ref()
+            .map(|b| b.doctor.errors + b.doctor.warnings + b.doctor.infos)
+            .unwrap_or(0);
+        let drift_count = self
+            .bundle
+            .as_ref()
+            .map(|b| b.multi_harness.drifted_count)
+            .unwrap_or(0);
 
-            let art_count = self.bundle.as_ref().map(|b| b.scan.total_artifacts).unwrap_or(0);
-            let doc_count = self
-                .bundle
-                .as_ref()
-                .map(|b| b.doctor.errors + b.doctor.warnings + b.doctor.infos)
-                .unwrap_or(0);
-            let drift_count = self
-                .bundle
-                .as_ref()
-                .map(|b| b.multi_harness.total_groups)
-                .unwrap_or(0);
+        // Left Sidebar Navigation (clean domain separation)
+        egui::Panel::left("nav_sidebar")
+            .exact_size(220.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ui, |ui| {
+                ui.label(RichText::new("LLMs Drive Analyzer").strong().size(16.0));
+                ui.label(
+                    RichText::new(format!("v{}", updater::CURRENT_VERSION))
+                        .small()
+                        .color(pal.muted),
+                );
+                ui.add_space(10.0);
 
-            ui.horizontal_wrapped(|ui| {
-                for (idx, label) in [
-                    (0, format!("Artifacts ({})", art_count)),
-                    (1, format!("Config Doctor ({})", doc_count)),
-                    (2, format!("Multi-Harness & Drift ({})", drift_count)),
-                    (3, "Hardware & Capacity".to_string()),
+                if ui
+                    .add_enabled(
+                        !is_scanning,
+                        egui::Button::new("Scan AI (Normal)").min_size(egui::vec2(194.0, 30.0)),
+                    )
+                    .clicked()
+                {
+                    self.start_scan(false);
+                }
+                if ui
+                    .add_enabled(
+                        !is_scanning,
+                        egui::Button::new("Deep Scan (All Drives)").min_size(egui::vec2(194.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    self.start_scan(true);
+                }
+
+                ui.add_space(14.0);
+                ui.label(RichText::new("WORKSPACE").small().strong().color(pal.muted));
+                ui.add_space(4.0);
+                for (p, label) in [
+                    (NavPage::Artifacts, format!("Artifacts ({})", art_count)),
+                    (NavPage::Doctor, format!("Config Doctor ({})", doc_total)),
+                    (NavPage::Drift, format!("Multi-Harness ({})", drift_count)),
                 ] {
-                    if ui.selectable_label(self.subtab == idx, label).clicked() {
-                        self.subtab = idx;
+                    if ui.selectable_label(self.page == p, label).clicked() {
+                        self.page = p;
                         self.visible_limit = 150;
                     }
                 }
-                ui.add_space(8.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("Filter by harness, kind, path...")
-                        .desired_width(240.0),
-                );
+
+                ui.add_space(14.0);
+                ui.label(RichText::new("SYSTEM").small().strong().color(pal.muted));
+                ui.add_space(4.0);
+                if ui
+                    .selectable_label(self.page == NavPage::Hardware, "Hardware & Capacity")
+                    .clicked()
+                {
+                    self.page = NavPage::Hardware;
+                }
+                if ui
+                    .selectable_label(self.page == NavPage::Settings, "Settings & Updates")
+                    .clicked()
+                {
+                    self.page = NavPage::Settings;
+                }
+
+                if is_scanning {
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        let phase = self.scan_progress.phase.lock().clone();
+                        ui.label(RichText::new(phase).small().color(pal.accent).strong());
+                    });
+                    let dirs = self.scan_progress.scanned_dirs.load(Ordering::Relaxed);
+                    let files = self.scan_progress.scanned_files.load(Ordering::Relaxed);
+                    let arts = self.scan_progress.artifacts_found.load(Ordering::Relaxed);
+                    let secs = self.scan_progress.elapsed_secs();
+                    ui.label(
+                        RichText::new(format!("{} dirs | {} files\n{} artifacts | {:.1}s", dirs, files, arts, secs))
+                            .small()
+                            .color(pal.muted),
+                    );
+                }
             });
 
-            ui.add_space(8.0);
+        egui::CentralPanel::default().show(ui, |ui| {
+            // KPI Summary Strip + Contextual Export Bar
+            if let Some(bundle) = &self.bundle {
+                ui.horizontal_wrapped(|ui| {
+                    kpi_card(ui, "ARTIFACTS", &bundle.scan.total_artifacts.to_string(), pal.accent, pal);
+                    kpi_card(
+                        ui,
+                        "EST. TOKENS",
+                        &format!("~{}k", bundle.scan.total_tokens_est / 1000),
+                        pal.purple,
+                        pal,
+                    );
+                    kpi_card(
+                        ui,
+                        "DOCTOR ERRORS",
+                        &doc_errors.to_string(),
+                        if doc_errors > 0 { pal.rose } else { pal.green },
+                        pal,
+                    );
+                    kpi_card(
+                        ui,
+                        "DRIFTED GROUPS",
+                        &drift_count.to_string(),
+                        if drift_count > 0 { pal.amber } else { pal.green },
+                        pal,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Export OKF Wiki").clicked() {
+                            let out_dir = dirs::data_local_dir()
+                                .unwrap_or_else(std::env::temp_dir)
+                                .join("llms-drive-analyzer")
+                                .join("ai-wiki");
+                            match export_okf_wiki(&out_dir, bundle, self.hardware.as_ref()) {
+                                Ok(p) => {
+                                    let p_str = p.to_string_lossy().into_owned();
+                                    ui.ctx().copy_text(p_str.clone());
+                                    self.banner = Some((
+                                        format!("Exported OKF Wiki to {} (path copied)", p_str),
+                                        false,
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.banner = Some((format!("Wiki export failed: {}", e), true));
+                                }
+                            }
+                        }
+                        if ui.button("Copy Result").clicked() {
+                            let md = render_summary_markdown(bundle, self.hardware.as_ref());
+                            ui.ctx().copy_text(md);
+                            self.banner = Some((
+                                "Copied audit summary (Markdown) to clipboard.".to_string(),
+                                false,
+                            ));
+                        }
+                    });
+                });
+
+                if bundle.scan.offer_deep_scan && !is_scanning {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(pal.card_bg_2)
+                        .stroke(Stroke::new(1.0, pal.accent))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "Normal scan complete. Search non-standard locations across all drives?",
+                                    )
+                                    .color(pal.accent),
+                                );
+                                if ui.small_button("Run Deep Scan Now").clicked() {
+                                    self.start_scan(true);
+                                }
+                            });
+                        });
+                }
+                ui.add_space(8.0);
+            }
+
+            if matches!(self.page, NavPage::Artifacts | NavPage::Doctor | NavPage::Drift) {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter)
+                            .hint_text("Filter by harness, kind, rule, or path...")
+                            .desired_width(320.0),
+                    );
+                });
+                ui.add_space(8.0);
+            }
+
             let q = self.filter.trim().to_lowercase();
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| match self.subtab {
-                    0 => render_artifacts(ui, self.bundle.as_ref(), &q, &mut self.visible_limit, pal),
-                    1 => render_doctor(ui, self.bundle.as_ref(), &q, pal),
-                    2 => {
+                .show(ui, |ui| match self.page {
+                    NavPage::Artifacts => {
+                        render_artifacts(ui, self.bundle.as_ref(), &q, &mut self.visible_limit, pal)
+                    }
+                    NavPage::Doctor => render_doctor(ui, self.bundle.as_ref(), &q, pal),
+                    NavPage::Drift => {
                         if let Some((src, dst)) = render_drift(ui, self.bundle.as_ref(), &q, pal) {
                             match sync_drift_file(Path::new(&src), Path::new(&dst)) {
                                 Ok(()) => {
@@ -443,7 +502,7 @@ impl eframe::App for LlmsAnalyzerApp {
                             }
                         }
                     }
-                    _ => {
+                    NavPage::Hardware => {
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
@@ -461,6 +520,55 @@ impl eframe::App for LlmsAnalyzerApp {
                         });
                         ui.add_space(8.0);
                         render_hardware(ui, self.hardware.as_ref(), pal);
+                    }
+                    NavPage::Settings => {
+                        egui::Frame::new()
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new("Appearance").strong().size(15.0));
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Theme:");
+                                    ui.selectable_value(&mut self.theme_mode, ThemeMode::System, "OS System");
+                                    ui.selectable_value(&mut self.theme_mode, ThemeMode::Dark, "Dark");
+                                    ui.selectable_value(&mut self.theme_mode, ThemeMode::Light, "Light");
+                                });
+
+                                ui.add_space(12.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("Accessibility").strong().size(15.0));
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Text scale:");
+                                    if ui.small_button("A-").clicked() {
+                                        self.ui_scale = (self.ui_scale - 0.1).clamp(0.85, 1.5);
+                                    }
+                                    ui.label(format!("{}%", (self.ui_scale * 100.0).round() as i32));
+                                    if ui.small_button("A+").clicked() {
+                                        self.ui_scale = (self.ui_scale + 0.1).clamp(0.85, 1.5);
+                                    }
+                                    if ui.small_button("Reset").clicked() {
+                                        self.ui_scale = 1.0;
+                                    }
+                                });
+
+                                ui.add_space(12.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("Updates").strong().size(15.0));
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("Installed version: v{}", updater::CURRENT_VERSION));
+                                    if ui.button("Check for Updates").clicked() {
+                                        self.start_update_check();
+                                    }
+                                });
+                            });
                     }
                 });
         });
@@ -543,6 +651,7 @@ fn render_artifacts(
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&a.canonical_name).strong());
                     ui.label(RichText::new(a.harness.as_str()).color(pal.accent).small());
@@ -602,6 +711,7 @@ fn render_doctor(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, pal
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(d.severity.as_str()).color(sev_color).strong());
                     ui.label(RichText::new(&d.rule_id).monospace().small());
@@ -655,6 +765,7 @@ fn render_drift(
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&g.canonical_name).strong());
                     ui.label(RichText::new(g.overlap_kind.as_str()).color(badge_color).small());
@@ -709,6 +820,7 @@ fn render_hardware(ui: &mut egui::Ui, hw: Option<&HardwareReport>, pal: Palette)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(RichText::new(format!("{} ({}) - {}", hw.os, hw.arch, hw.cpu_brand)).strong());
             ui.label(
                 RichText::new(format!(
@@ -779,4 +891,17 @@ fn render_hardware(ui: &mut egui::Ui, hw: Option<&HardwareReport>, pal: Palette)
             .color(color),
         );
     }
+}
+
+fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, accent: Color32, pal: Palette) {
+    egui::Frame::new()
+        .fill(pal.card_bg)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(110.0);
+            ui.label(RichText::new(label).small().color(pal.muted));
+            ui.label(RichText::new(value).strong().size(18.0).color(accent));
+        });
 }
