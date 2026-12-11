@@ -32,6 +32,10 @@ pub fn run_audit_with_progress(
     roots: &[PathBuf],
     progress: Option<&AiScanProgress>,
 ) -> AiAuditBundle {
+    audit(deep, roots, progress, true)
+}
+
+pub(crate) fn audit(deep: bool, roots: &[PathBuf], progress: Option<&AiScanProgress>, include_diffs: bool) -> AiAuditBundle {
     let scan = if deep {
         catalog::scan_ai_deep_with_progress(roots, progress)
     } else {
@@ -44,7 +48,7 @@ pub fn run_audit_with_progress(
     if let Some(p) = progress {
         p.set_phase("ANALYZING DRIFT");
     }
-    let multi_harness = drift::analyze_multi_harness(&scan.artifacts);
+    let multi_harness = drift::analyze_multi_harness(&scan.artifacts, include_diffs);
     if let Some(p) = progress {
         p.set_phase("DONE");
     }

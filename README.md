@@ -17,6 +17,10 @@ Cross-platform AI ecosystem, local LLM runtime/router, MCP, skill, rule & plugin
 
 ## Quick Start
 
+On Windows, download `llms-drive-analyzer-setup.exe` from Releases. The installer lets you change the destination, choose whether to install IDE integration, and configure shortcuts. The default destination is `%LOCALAPPDATA%\Programs\LLMs Drive Analyzer`.
+
+To build from source:
+
 ```bash
 cargo build --release
 
@@ -32,3 +36,12 @@ cargo build --release
 ./target/release/llms-drive-analyzer web --port 7842
 ./target/release/llms-drive-analyzer mcp
 ```
+
+
+## MCP result and write limits
+
+The MCP server uses local stdio. It supports discovery for MCP `2026-07-28` and the legacy initialize flow. Start with `scan_ai_ecosystem`, then use `read_audit_page` with the returned `audit_id`. Each process retains its latest scan. A new scan replaces it. Responses are capped at 8 KiB of JSON. Use the cursor with the same filters for the next page.
+
+Drift results describe changed ranges. The desktop app and CLI show the full comparison. Clients that support MCP Apps can render the scan summary in chat.
+
+Installs register the server in read-only mode. To enable approved syncs, plugin changes or export to a new folder, change the client command arguments to `mcp --allow-changes`. Approve each write before passing `confirm: true`. Sync and plugin changes require a backup.

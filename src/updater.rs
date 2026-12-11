@@ -25,6 +25,7 @@ pub const CURRENT_VERSION: &str = match option_env!("APP_VERSION") {
 const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/leodamac/llms-drive-analyzer/releases/latest";
 const WINDOWS_EXE_ASSET_NAME: &str = "llms-drive-analyzer.exe";
+const WINDOWS_SETUP_ASSET_NAME: &str = "llms-drive-analyzer-setup.exe";
 const UPDATE_PREFS_FILE: &str = "update_prefs.json";
 
 #[cfg(windows)]
@@ -43,6 +44,8 @@ pub struct ReleaseInfo {
     pub exe_download_url: Option<String>,
     pub exe_size: u64,
     pub exe_sha256: Option<String>,
+    #[serde(default)]
+    pub uses_setup: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -171,6 +174,7 @@ pub fn parse_github_release_json(raw: &str) -> Result<ReleaseInfo> {
     let mut exe_download_url = None;
     let mut exe_size = 0u64;
     let mut exe_sha256 = None;
+    let mut uses_setup = false;
 
     if let Some(assets) = val["assets"].as_array() {
         for asset in assets {
@@ -184,10 +188,13 @@ pub fn parse_github_release_json(raw: &str) -> Result<ReleaseInfo> {
             else {
                 continue;
             };
-            if asset_name == WINDOWS_EXE_ASSET_NAME {
+            if asset_name == WINDOWS_SETUP_ASSET_NAME
+                || (asset_name == WINDOWS_EXE_ASSET_NAME && !uses_setup)
+            {
                 exe_download_url = Some(dl_url.to_string());
                 exe_size = asset["size"].as_u64().unwrap_or(0);
                 exe_sha256 = asset["digest"].as_str().and_then(parse_sha256_digest);
+                uses_setup = asset_name == WINDOWS_SETUP_ASSET_NAME;
             }
         }
     }
@@ -202,6 +209,7 @@ pub fn parse_github_release_json(raw: &str) -> Result<ReleaseInfo> {
         exe_download_url,
         exe_size,
         exe_sha256,
+        uses_setup,
     })
 }
 
@@ -390,6 +398,11 @@ pub fn install_update_bg(release: ReleaseInfo, state: Arc<Mutex<UpdateInstallSta
 }
 
 fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallState>>) -> Result<()> {
+    let asset_name = if release.uses_setup {
+        WINDOWS_SETUP_ASSET_NAME
+    } else {
+        WINDOWS_EXE_ASSET_NAME
+    };
     let exe_url = release
         .exe_download_url
         .as_deref()
@@ -398,7 +411,7 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
             anyhow!(
                 "Release {} does not contain a valid {} asset.",
                 release.tag_name,
-                WINDOWS_EXE_ASSET_NAME
+                asset_name
             )
         })?;
 
@@ -407,30 +420,32 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
     let exe_dir = cur_exe
         .parent()
         .ok_or_else(|| anyhow!("Executable has no parent folder"))?;
-    check_dir_writable(exe_dir)?;
+    let staging_parent = if release.uses_setup {
+        std::env::temp_dir()
+    } else {
+        check_dir_writable(exe_dir)?;
+        exe_dir.to_path_buf()
+    };
 
     let pid = std::process::id();
-    let staging_dir = exe_dir.join(format!(
-        ".llms-drive-analyzer-update-{}-{}",
-        release.version, pid
-    ));
-    if staging_dir.exists() {
-        let _ = fs::remove_dir_all(&staging_dir);
-    }
+    let attempt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let staging_dir = staging_parent.join(format!(".llms-drive-analyzer-update-{pid}-{attempt}"));
     fs::create_dir(&staging_dir).context("Failed to create isolated update staging folder")?;
 
-    let new_exe = staging_dir.join(WINDOWS_EXE_ASSET_NAME);
+    let new_exe = staging_dir.join(asset_name);
     set_install_progress(
         state,
         "downloading",
-        &format!("Downloading v{} ({})...", release.version, WINDOWS_EXE_ASSET_NAME),
+        &format!("Downloading v{} ({asset_name})...", release.version),
     );
     curl_download_file(exe_url, &new_exe, 180)?;
 
     let expected = release.exe_sha256.as_deref().ok_or_else(|| {
         anyhow!(
             "Refusing to install {}: release is missing a verified SHA-256 digest",
-            WINDOWS_EXE_ASSET_NAME
+            asset_name
         )
     })?;
     set_install_progress(state, "verifying", "Verifying SHA-256 digest...");
@@ -438,7 +453,7 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
     if actual != expected {
         bail!(
             "SHA-256 mismatch for {} (expected {}, got {})",
-            WINDOWS_EXE_ASSET_NAME,
+            asset_name,
             expected,
             actual
         );
@@ -452,6 +467,25 @@ fn run_install_pipeline(release: &ReleaseInfo, state: &Arc<Mutex<UpdateInstallSt
     })?;
     if new_meta.len() < 100 * 1024 {
         bail!("Downloaded executable looks invalid (too small: {} bytes)", new_meta.len());
+    }
+
+    if release.uses_setup {
+        set_install_progress(state, "launching", "Opening Windows Setup...");
+        let status = Command::new(&new_exe)
+            .arg("/SP-")
+            .status()
+            .context("Could not open Windows Setup")?;
+        let _ = fs::remove_file(&new_exe);
+        let _ = fs::remove_dir(&staging_dir);
+        let mut st = state.lock();
+        st.running = false;
+        st.stage = "finished".to_string();
+        if !status.success() {
+            st.error = Some(format!("Windows Setup exited with {status}"));
+        } else {
+            st.ready_to_exit = true;
+        }
+        return Ok(());
     }
 
     set_install_progress(state, "launching", "Launching installer helper...");
@@ -678,11 +712,21 @@ mod tests {
         assert_eq!(info.name, "Drive Analyzer v0.2.0");
         assert_eq!(info.body, "Added auto-updater");
         assert_eq!(info.exe_size, 1_234_567);
+        assert!(!info.uses_setup);
         assert!(info.exe_download_url.is_some());
         assert_eq!(
             info.exe_sha256.as_deref(),
             Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
         );
+
+        let setup_json = json.replace(WINDOWS_EXE_ASSET_NAME, WINDOWS_SETUP_ASSET_NAME);
+        let setup = parse_github_release_json(&setup_json).expect("setup-only release should parse");
+        assert!(setup.uses_setup);
+        assert!(setup
+            .exe_download_url
+            .as_deref()
+            .is_some_and(|url| url.ends_with(WINDOWS_SETUP_ASSET_NAME)));
+        assert_eq!(setup.exe_sha256, info.exe_sha256);
 
         let draft_json = r#"{"tag_name":"v0.2.1","draft":true,"prerelease":false,"html_url":"https://github.com/rimacias/drive-analyzer/releases/tag/v0.2.1"}"#;
         assert!(parse_github_release_json(draft_json).is_err());

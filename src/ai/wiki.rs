@@ -1,6 +1,6 @@
 //! Agent-friendly OKF (Open Knowledge Format) + `llms.txt` Wiki generator.
 //! Produces a portable Markdown knowledge graph with YAML frontmatter (`type`, `title`,
-//! `description`, `resource`, `tags`, `timestamp`), `llms.txt`, `index.md`, and `log.md`.
+//! `description`, `tags`, `x-scan-epoch`), `llms.txt`, `index.md`, and `log.md`.
 
 use super::AiAuditBundle;
 use crate::hardware::HardwareReport;
@@ -17,18 +17,11 @@ fn unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-fn okf_frontmatter(
-    kind: &str,
-    title: &str,
-    description: &str,
-    resource: &str,
-    tags: &[&str],
-    ts: u64,
-) -> String {
+fn okf_frontmatter(kind: &str, title: &str, description: &str, tags: &[&str], ts: u64) -> String {
     let tags_yaml = tags.join(", ");
     format!(
-        "---\ntype: {}\ntitle: \"{}\"\ndescription: \"{}\"\nresource: \"{}\"\ntags: [{}]\ntimestamp: {}\n---\n\n",
-        kind, title, description, resource, tags_yaml, ts
+        "---\ntype: {}\ntitle: \"{}\"\ndescription: \"{}\"\ntags: [{}]\nx-scan-epoch: {}\n---\n\n",
+        kind, title, description, tags_yaml, ts
     )
 }
 
@@ -66,7 +59,7 @@ pub fn render_summary_markdown(bundle: &AiAuditBundle, hw: Option<&HardwareRepor
     out
 }
 
-/// Exports a full OKF-compliant Markdown wiki + `llms.txt` into `out_dir`.
+/// Exports an OKF Markdown wiki and a short discovery file into `out_dir`.
 pub fn export_okf_wiki(
     out_dir: &Path,
     bundle: &AiAuditBundle,
@@ -75,42 +68,23 @@ pub fn export_okf_wiki(
     fs::create_dir_all(out_dir)?;
     let ts = unix_timestamp();
 
-    // 1. llms.txt (agent discovery entrypoint)
-    let llms_txt = format!(
-        "# LLMs Drive Analyzer Knowledge Base\n\n\
-        > Portable OKF-compliant AI ecosystem audit, Config Doctor diagnostics, multi-harness drift graph, and measured local LLM hardware capacity.\n\n\
-        ## Index\n\
-        - [Index](./index.md): Master overview and links\n\
-        - [Harnesses & Artifacts](./harnesses.md): {} discovered artifacts (~{} tokens)\n\
-        - [Config Doctor](./doctor.md): {} errors, {} warnings\n\
-        - [Multi-Harness & Drift](./drift.md): {} overlap groups ({} drifted)\n\
-        - [Hardware & Capacity](./hardware.md): Measured CPU, RAM, GPU/VRAM, disk cold/cached, and parameter matrix\n\
-        - [Audit Log](./log.md): Chronological run history\n",
-        bundle.scan.total_artifacts,
-        bundle.scan.total_tokens_est,
-        bundle.doctor.errors,
-        bundle.doctor.warnings,
-        bundle.multi_harness.total_groups,
-        bundle.multi_harness.drifted_count
-    );
-    fs::write(out_dir.join("llms.txt"), llms_txt)?;
+    fs::write(
+        out_dir.join("llms.txt"),
+        "# Drive Analyzer audit\n\n> Local AI configuration and hardware audit.\n\n## Start here\n\n- [Audit index](./index.md): Choose the relevant section.\n",
+    )?;
 
-    // 2. index.md
-    let mut index_md = okf_frontmatter(
-        "index",
-        "AI Ecosystem Knowledge Index",
-        "Master OKF index for local AI harnesses, MCPs, skills, rules, drift, and hardware.",
-        "llms-drive-analyzer",
-        &["okf", "ai-ecosystem", "index"],
-        ts,
+    let mut index_md = String::from(
+        "---\nokf_version: \"0.3\"\ntitle: Drive Analyzer audit\ndescription: Local AI artifacts, diagnostics, drift, and hardware measurements.\n---\n\n# Audit sections\n\n",
     );
-    index_md.push_str(&render_summary_markdown(bundle, hw));
-    index_md.push_str("\n## Wiki Pages\n");
-    index_md.push_str("- [[harnesses]] — Discovered harnesses, skills, rules, plugins, MCPs\n");
-    index_md.push_str("- [[doctor]] — Config Doctor diagnostics and suggested fixes\n");
-    index_md.push_str("- [[drift]] — Multi-harness overlaps, shadows, and git diffs\n");
-    index_md.push_str("- [[hardware]] — Measured hardware profile & LLM capacity matrix\n");
-    index_md.push_str("- [[log]] — Chronological audit log\n");
+    index_md.push_str(&format!(
+        "- [Artifacts](./harnesses.md) - {} artifacts by client and type.\n- [Diagnostics](./doctor.md) - {} errors, {} warnings.\n- [Drift](./drift.md) - {} changed groups.\n",
+        bundle.scan.total_artifacts, bundle.doctor.errors, bundle.doctor.warnings,
+        bundle.multi_harness.drifted_count
+    ));
+    if hw.is_some() {
+        index_md.push_str("- [Hardware](./hardware.md) - Measurements and model capacity.\n");
+    }
+    index_md.push_str("- [Audit history](./log.md) - Run timestamps and counts.\n");
     fs::write(out_dir.join("index.md"), index_md)?;
 
     // 3. harnesses.md
@@ -118,7 +92,7 @@ pub fn export_okf_wiki(
         "catalog",
         "Discovered AI Harnesses & Artifacts",
         "Complete inventory of discovered AI configs, skills, rules, plugins, hooks, MCPs, and models.",
-        "llms-drive-analyzer/scan",
+
         &["okf", "harnesses", "mcp", "skills"],
         ts,
     );
@@ -127,79 +101,82 @@ pub fn export_okf_wiki(
         harnesses_md.push_str(&format!("- **{}:** {} artifacts\n", h, count));
     }
     harnesses_md.push_str("\n## Artifacts\n\n");
-    for a in &bundle.scan.artifacts {
-        harnesses_md.push_str(&format!(
-            "- **{}** (`{}` · `{}` · `{}` · ~{} tok): `{}`\n",
-            a.canonical_name,
-            a.harness.as_str(),
-            a.kind.as_str(),
-            a.scope.as_str(),
-            a.tokens_est,
-            a.path
-        ));
-    }
-    fs::write(out_dir.join("harnesses.md"), harnesses_md)?;
+    write_wiki_pages(
+        out_dir,
+        "harnesses",
+        &harnesses_md,
+        bundle.scan.artifacts.iter().map(|a| {
+            format!(
+                "- **{}** ({}, {}, ~{} tokens): `{}`\n",
+                wiki_field(&a.canonical_name, 100),
+                a.harness.as_str(),
+                a.kind.as_str(),
+                a.tokens_est,
+                wiki_field(&a.path, 480)
+            )
+        }),
+    )?;
 
-    // 4. doctor.md
     let mut doctor_md = okf_frontmatter(
         "diagnostics",
         "Config Doctor Diagnostics",
-        "Spec-linter findings across MCPs, plugins, skills, rules, and hooks.",
-        "llms-drive-analyzer/doctor",
+        "Configuration findings and suggested fixes.",
         &["okf", "doctor", "linter"],
         ts,
     );
     doctor_md.push_str("# Config Doctor\n\n");
     if bundle.doctor.diagnostics.is_empty() {
         doctor_md.push_str("No configuration issues detected.\n");
-    } else {
-        for d in &bundle.doctor.diagnostics {
-            doctor_md.push_str(&format!(
+    }
+    write_wiki_pages(
+        out_dir,
+        "doctor",
+        &doctor_md,
+        bundle.doctor.diagnostics.iter().map(|d| {
+            format!(
                 "- **[{}] `{}`** ({}) `{}`\n  - Issue: {}\n  - Fix: {}\n",
                 d.severity.as_str(),
-                d.rule_id,
-                d.harness,
-                d.path,
-                d.message,
-                d.suggested_fix
-            ));
-        }
-    }
-    fs::write(out_dir.join("doctor.md"), doctor_md)?;
+                wiki_field(&d.rule_id, 80),
+                wiki_field(&d.harness, 80),
+                wiki_field(&d.path, 480),
+                wiki_field(&d.message, 280),
+                wiki_field(&d.suggested_fix, 280)
+            )
+        }),
+    )?;
 
-    // 5. drift.md
     let mut drift_md = okf_frontmatter(
         "drift",
         "Multi-Harness Overlaps & Drift",
-        "Symlinks, cross-harness mirrors, precedence shadows, and unified git diffs.",
-        "llms-drive-analyzer/drift",
+        "Symlinks, mirrors, precedence and drift.",
         &["okf", "drift", "multi-harness"],
         ts,
     );
-    drift_md.push_str("# Multi-Harness & Drift\n\n");
-    for g in &bundle.multi_harness.groups {
-        drift_md.push_str(&format!(
-            "## {} — {}\n- Harnesses: {}\n- Recommendation: {}\n",
-            g.canonical_name,
-            g.overlap_kind.as_str(),
-            g.harnesses.join(", "),
-            g.recommendation
-        ));
-        for p in &g.paths {
-            drift_md.push_str(&format!("  - `{}`\n", p));
-        }
-        if let Some(diff) = &g.unified_diff {
-            drift_md.push_str(&format!("\n```diff\n{}\n```\n\n", diff));
-        }
-    }
-    fs::write(out_dir.join("drift.md"), drift_md)?;
+    drift_md
+        .push_str("# Multi-Harness & Drift\n\nReview full file differences in the local app.\n\n");
+    write_wiki_pages(
+        out_dir,
+        "drift",
+        &drift_md,
+        bundle.multi_harness.groups.iter().flat_map(|g| {
+            g.paths.iter().map(move |path| {
+                format!(
+                    "- **{}** ({}, {} copies): `{}`\n",
+                    wiki_field(&g.canonical_name, 120),
+                    g.overlap_kind.as_str(),
+                    g.paths.len(),
+                    wiki_field(path, 480)
+                )
+            })
+        }),
+    )?;
 
     // 6. hardware.md
     let mut hw_md = okf_frontmatter(
         "hardware",
         "Hardware Profile & Local LLM Capacity",
         "Measured CPU, RAM, multi-vendor GPU/VRAM, cold/cached disk throughput, and parameter matrix.",
-        "llms-drive-analyzer/hardware",
+
         &["okf", "hardware", "benchmark", "local-llm"],
         ts,
     );
@@ -240,7 +217,10 @@ pub fn export_okf_wiki(
     // 7. log.md (append-only chronological log)
     let log_path = out_dir.join("log.md");
     let exists = log_path.exists();
-    let mut log_f = OpenOptions::new().create(true).append(true).open(&log_path)?;
+    let mut log_f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
     if !exists {
         write!(
             log_f,
@@ -249,7 +229,6 @@ pub fn export_okf_wiki(
                 "log",
                 "Audit History Log",
                 "Chronological log of AI ecosystem audits.",
-                "llms-drive-analyzer/log",
                 &["okf", "log"],
                 ts
             )
@@ -270,6 +249,43 @@ pub fn export_okf_wiki(
     fs::write(out_dir.join("report.html"), html_report)?;
 
     Ok(out_dir.to_path_buf())
+}
+
+fn wiki_field(value: &str, max: usize) -> String {
+    let mut text = value[..value.floor_char_boundary(max)].replace(['\r', '\n', '`'], " ");
+    if text.len() < value.len() && value.len() > max {
+        text.push('…');
+    }
+    text
+}
+
+fn write_wiki_pages(
+    out: &Path,
+    name: &str,
+    heading: &str,
+    rows: impl Iterator<Item = String>,
+) -> Result<()> {
+    const BUDGET: usize = 6 * 1024;
+    let mut page = heading.to_string();
+    let mut index = 1;
+    let filename = |page| {
+        if page == 1 {
+            format!("{name}.md")
+        } else {
+            format!("{name}-{page}.md")
+        }
+    };
+    for row in rows {
+        if page.len() + row.len() + 160 > BUDGET {
+            page.push_str(&format!("\n[Next page](./{})\n", filename(index + 1)));
+            fs::write(out.join(filename(index)), &page)?;
+            index += 1;
+            page = heading.to_string();
+        }
+        page.push_str(&row);
+    }
+    fs::write(out.join(filename(index)), page)?;
+    Ok(())
 }
 
 fn esc_html(s: &str) -> String {
@@ -328,4 +344,36 @@ fn render_self_contained_html(bundle: &AiAuditBundle, hw: Option<&HardwareReport
         bundle.doctor.diagnostics.len(),
         rows
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wiki_index_links_bounded_pages_without_losing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = (0..100).map(|i| format!("- Item {i:03}: {}\n", "x".repeat(480)));
+        write_wiki_pages(dir.path(), "doctor", "# Doctor\n", rows).unwrap();
+        let mut total = 0;
+        let mut page = 1;
+        loop {
+            let name = if page == 1 {
+                "doctor.md".into()
+            } else {
+                format!("doctor-{page}.md")
+            };
+            let content = fs::read_to_string(dir.path().join(name)).unwrap();
+            assert!(content.len() <= 6 * 1024);
+            total += content
+                .lines()
+                .filter(|line| line.starts_with("- Item "))
+                .count();
+            page += 1;
+            if !content.contains(&format!("[Next page](./doctor-{page}.md)")) {
+                break;
+            }
+        }
+        assert_eq!(total, 100);
+    }
 }

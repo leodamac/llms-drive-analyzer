@@ -29,28 +29,33 @@ pub fn backups_dir() -> Result<PathBuf> {
 
 /// Creates a timestamped backup of `original` before modifying it.
 pub fn create_backup(original: &Path, actor: &str, reason: &str) -> Result<BackupEntry> {
-    if !original.exists() {
-        return Err(anyhow!("Cannot backup non-existent file: {}", original.display()));
+    create_backup_in(original, actor, reason, &backups_dir()?)
+}
+
+fn create_backup_in(original: &Path, actor: &str, reason: &str, dir: &Path) -> Result<BackupEntry> {
+    if !original.is_file() {
+        return Err(anyhow!(
+            "Cannot backup non-existent file: {}",
+            original.display()
+        ));
     }
-    let dir = backups_dir()?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let fname = original
+    let mut staged = tempfile::Builder::new()
+        .prefix("backup-")
+        .tempfile_in(dir)?;
+    let mut source = fs::File::open(original)
+        .with_context(|| format!("Failed opening {}", original.display()))?;
+    let size_bytes = std::io::copy(&mut source, staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+    let backup_path = staged.path().to_path_buf();
+    let id = backup_path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_string());
-    let id = format!("{}_{}", ts, fname.replace(['\\', '/', ':'], "_"));
-    let backup_path = dir.join(&id);
-    fs::copy(original, &backup_path).with_context(|| {
-        format!(
-            "Failed copying {} to backup {}",
-            original.display(),
-            backup_path.display()
-        )
-    })?;
-    let size_bytes = fs::metadata(&backup_path).map(|m| m.len()).unwrap_or(0);
+        .context("Backup has no file name")?
+        .to_string_lossy()
+        .into_owned();
 
     let entry = BackupEntry {
         id: id.clone(),
@@ -63,7 +68,14 @@ pub fn create_backup(original: &Path, actor: &str, reason: &str) -> Result<Backu
     };
 
     let meta_path = dir.join(format!("{}.meta.json", id));
-    fs::write(&meta_path, serde_json::to_string_pretty(&entry)?)?;
+    let mut metadata = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(metadata.as_file_mut(), &entry)?;
+    metadata.as_file().sync_all()?;
+    metadata.persist_noclobber(&meta_path)?;
+    if let Err(error) = staged.keep() {
+        let _ = fs::remove_file(&meta_path);
+        return Err(error.into());
+    }
     Ok(entry)
 }
 
@@ -117,4 +129,22 @@ pub fn delete_backup(entry: &BackupEntry) -> Result<()> {
         fs::remove_file(meta)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn immediate_backups_of_the_same_name_keep_both_versions() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("settings.json");
+        fs::write(&source, "first").unwrap();
+        let first = create_backup_in(&source, "test", "first", root.path()).unwrap();
+        fs::write(&source, "second").unwrap();
+        let second = create_backup_in(&source, "test", "second", root.path()).unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(fs::read_to_string(first.backup_path).unwrap(), "first");
+        assert_eq!(fs::read_to_string(second.backup_path).unwrap(), "second");
+    }
 }
