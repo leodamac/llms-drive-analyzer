@@ -132,6 +132,8 @@ jobs:
 
       - name: Build release binary
         if: steps.semver.outputs.should_release == 'true'
+        env:
+          APP_VERSION: ${{ steps.semver.outputs.version }}
         run: cargo build --release
 
       - name: Package OS-agnostic AI Plugin bundle & SHA256SUMS

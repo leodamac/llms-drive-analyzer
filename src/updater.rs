@@ -17,7 +17,10 @@ use std::sync::Arc;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = match option_env!("APP_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/leodamac/llms-drive-analyzer/releases/latest";
