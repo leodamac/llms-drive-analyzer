@@ -789,6 +789,19 @@ impl eframe::App for LlmsAnalyzerApp {
     }
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
 fn render_artifacts(
     ui: &mut egui::Ui,
     bundle: Option<&AiAuditBundle>,
@@ -812,10 +825,10 @@ fn render_artifacts(
     let mut shown = 0usize;
     for a in &bundle.scan.artifacts {
         if !q.is_empty()
-            && !a.path.to_lowercase().contains(q)
-            && !a.harness.as_str().to_lowercase().contains(q)
-            && !a.kind.as_str().to_lowercase().contains(q)
-            && !a.canonical_name.to_lowercase().contains(q)
+            && !contains_ascii_ci(&a.path, q)
+            && !contains_ascii_ci(a.harness.as_str(), q)
+            && !contains_ascii_ci(a.kind.as_str(), q)
+            && !contains_ascii_ci(&a.canonical_name, q)
         {
             continue;
         }
@@ -881,9 +894,9 @@ fn render_doctor(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, pal
     }
     for d in &bundle.doctor.diagnostics {
         if !q.is_empty()
-            && !d.path.to_lowercase().contains(q)
-            && !d.rule_id.to_lowercase().contains(q)
-            && !d.message.to_lowercase().contains(q)
+            && !contains_ascii_ci(&d.path, q)
+            && !contains_ascii_ci(&d.rule_id, q)
+            && !contains_ascii_ci(&d.message, q)
         {
             continue;
         }
