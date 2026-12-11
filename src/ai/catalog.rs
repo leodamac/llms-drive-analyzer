@@ -713,14 +713,51 @@ pub fn parse_frontmatter(text: &str) -> Option<FrontmatterMeta> {
         always_apply: None,
     };
 
+    let mut current_multiline_key: Option<String> = None;
+    let mut multiline_buf = String::new();
+
+    let flush_multiline = |key: &mut Option<String>, buf: &mut String, meta: &mut FrontmatterMeta| {
+        if let Some(k) = key.take() {
+            let val = buf.trim().to_string();
+            buf.clear();
+            if !val.is_empty() {
+                match k.as_str() {
+                    "name" => meta.name = Some(val),
+                    "description" => meta.description = Some(val),
+                    "trigger" => meta.trigger = Some(val),
+                    "globs" => meta.globs = Some(val),
+                    _ => {}
+                }
+            }
+        }
+    };
+
     for line in block.lines() {
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        if is_indented && current_multiline_key.is_some() {
+            if !multiline_buf.is_empty() {
+                multiline_buf.push(' ');
+            }
+            multiline_buf.push_str(line.trim());
+            continue;
+        }
+        flush_multiline(&mut current_multiline_key, &mut multiline_buf, &mut meta);
+
         let l = line.trim();
         if let Some((k, v)) = l.split_once(':') {
             let key = k.trim().to_lowercase();
-            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            if val.is_empty() || val == ">-" || val == "|" {
+            let raw_val = v.trim();
+            if raw_val.is_empty()
+                || raw_val == ">"
+                || raw_val == ">-"
+                || raw_val == "|"
+                || raw_val == "|-"
+            {
+                current_multiline_key = Some(key);
+                multiline_buf.clear();
                 continue;
             }
+            let val = raw_val.trim_matches('"').trim_matches('\'').to_string();
             match key.as_str() {
                 "name" => meta.name = Some(val),
                 "description" => meta.description = Some(val),
@@ -733,6 +770,7 @@ pub fn parse_frontmatter(text: &str) -> Option<FrontmatterMeta> {
             }
         }
     }
+    flush_multiline(&mut current_multiline_key, &mut multiline_buf, &mut meta);
     Some(meta)
 }
 

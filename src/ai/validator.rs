@@ -381,8 +381,11 @@ fn validate_plugin(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
         }
     }
 
-    // Native Antigravity plugin check: hooks/hooks.json should be at plugin root
-    if a.harness == AiHarness::Antigravity {
+    let fname = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if a.harness == AiHarness::Antigravity && fname == "plugin.json" {
         if let Some(plugin_dir) = p.parent() {
             if plugin_dir.join("hooks").join("hooks.json").exists()
                 && !plugin_dir.join("hooks.json").exists()
