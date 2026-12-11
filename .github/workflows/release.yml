@@ -136,6 +136,16 @@ jobs:
           APP_VERSION: ${{ steps.semver.outputs.version }}
         run: cargo build --release
 
+      - name: Build native Windows Setup Installer (.exe via Inno Setup)
+        if: steps.semver.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=${{ steps.semver.outputs.version }}" "installer\llms-drive-analyzer.iss"
+
       - name: Package OS-agnostic AI Plugin, Windows Installer Pack & SHA256SUMS
         if: steps.semver.outputs.should_release == 'true'
         shell: pwsh
@@ -145,19 +155,13 @@ jobs:
           Copy-Item -Recurse -Force "plugin/*" $stage
           Compress-Archive -Path $stage -DestinationPath "target/release/llms-drive-analyzer-plugin.zip" -Force
 
-          $winStage = "target/release/win-installer-stage/llms-drive-analyzer-windows"
-          New-Item -ItemType Directory -Force -Path $winStage | Out-Null
-          Copy-Item -Recurse -Force "plugin/*" $winStage
-          Copy-Item -Force "target/release/llms-drive-analyzer.exe" $winStage
-          Compress-Archive -Path $winStage -DestinationPath "target/release/llms-drive-analyzer-windows-installer.zip" -Force
-
           $exeHash = (Get-FileHash "target/release/llms-drive-analyzer.exe" -Algorithm SHA256).Hash.ToLower()
+          $setupHash = (Get-FileHash "target/release/llms-drive-analyzer-setup.exe" -Algorithm SHA256).Hash.ToLower()
           $zipHash = (Get-FileHash "target/release/llms-drive-analyzer-plugin.zip" -Algorithm SHA256).Hash.ToLower()
-          $winHash = (Get-FileHash "target/release/llms-drive-analyzer-windows-installer.zip" -Algorithm SHA256).Hash.ToLower()
           @(
+            "$setupHash  llms-drive-analyzer-setup.exe"
             "$exeHash  llms-drive-analyzer.exe"
             "$zipHash  llms-drive-analyzer-plugin.zip"
-            "$winHash  llms-drive-analyzer-windows-installer.zip"
           ) | Set-Content -Path "target/release/SHA256SUMS.txt" -Encoding utf8
 
       - name: Publish GitHub Release
@@ -169,9 +173,9 @@ jobs:
           name: ${{ steps.semver.outputs.tag }}
           generate_release_notes: true
           files: |
+            target/release/llms-drive-analyzer-setup.exe
             target/release/llms-drive-analyzer.exe
             target/release/llms-drive-analyzer-plugin.zip
-            target/release/llms-drive-analyzer-windows-installer.zip
             target/release/SHA256SUMS.txt
             plugin/mcp_config.json
             plugin/vscode-mcp.json
