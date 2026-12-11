@@ -63,6 +63,9 @@ jobs:
     needs: ci
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    outputs:
+      releases_created: ${{ steps.release.outputs.releases_created }}
+      release_tag: ${{ fromJSON(steps.release.outputs.releases)[0].tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -73,12 +76,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run release-plz (Release PR & auto SemVer tag)
+        id: release
         uses: release-plz/action@v0.5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   release-assets:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: release-plz
+    if: needs.release-plz.outputs.releases_created == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -112,7 +117,7 @@ jobs:
       - name: Attach artifacts to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ needs.release-plz.outputs.release_tag }}
           files: |
             target/release/llms-drive-analyzer.exe
             target/release/llms-drive-analyzer-plugin.zip
