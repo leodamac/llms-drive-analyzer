@@ -265,5 +265,67 @@ pub fn export_okf_wiki(
         bundle.multi_harness.drifted_count
     )?;
 
+    // 8. Self-contained interactive HTML report for humans (while agents read llms.txt & OKF .md)
+    let html_report = render_self_contained_html(bundle, hw);
+    fs::write(out_dir.join("report.html"), html_report)?;
+
     Ok(out_dir.to_path_buf())
+}
+
+fn esc_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn render_self_contained_html(bundle: &AiAuditBundle, hw: Option<&HardwareReport>) -> String {
+    let mut rows = String::new();
+    for d in &bundle.doctor.diagnostics {
+        rows.push_str(&format!(
+            "<tr><td><strong>{}</strong></td><td><code>{}</code></td><td>{}</td><td>{}<br/><small>{}</small></td></tr>",
+            esc_html(d.severity.as_str()),
+            esc_html(&d.rule_id),
+            esc_html(&d.harness),
+            esc_html(&d.message),
+            esc_html(&d.path)
+        ));
+    }
+    let hw_line = hw
+        .map(|h| {
+            format!(
+                "{} ({} threads) · RAM {:.1}/{:.1} GB · RAM BW {:.1} GB/s",
+                esc_html(&h.cpu_brand),
+                h.logical_cores,
+                h.ram_available_gb,
+                h.ram_total_gb,
+                h.benchmark.ram_bandwidth_gb_s
+            )
+        })
+        .unwrap_or_else(|| "Not benchmarked".to_string());
+
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><title>LLMs Drive Analyzer Report</title>\
+        <style>:root{{color-scheme:light dark;font-family:system-ui,sans-serif}}body{{max-width:1100px;margin:24px auto;padding:0 16px}}\
+        .kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:16px 0}}\
+        .kpi{{border:1px solid #8884;border-radius:8px;padding:12px}}table{{width:100%;border-collapse:collapse;margin-top:12px}}\
+        th,td{{text-align:left;padding:8px;border-bottom:1px solid #8883;vertical-align:top}}</style></head><body>\
+        <h1>LLMs Drive Analyzer — Audit Report</h1><p>{}</p>\
+        <div class=\"kpis\">\
+          <div class=\"kpi\"><small>Artifacts</small><h2>{}</h2></div>\
+          <div class=\"kpi\"><small>Est. Tokens</small><h2>~{}k</h2></div>\
+          <div class=\"kpi\"><small>Doctor Errors</small><h2>{}</h2></div>\
+          <div class=\"kpi\"><small>Drifted Groups</small><h2>{}</h2></div>\
+        </div>\
+        <h2>Config Doctor Diagnostics ({} total)</h2>\
+        <table><thead><tr><th>Severity</th><th>Rule</th><th>Harness</th><th>Details</th></tr></thead><tbody>{}</tbody></table>\
+        </body></html>",
+        hw_line,
+        bundle.scan.total_artifacts,
+        bundle.scan.total_tokens_est / 1000,
+        bundle.doctor.errors,
+        bundle.multi_harness.drifted_count,
+        bundle.doctor.diagnostics.len(),
+        rows
+    )
 }

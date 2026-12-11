@@ -20,6 +20,8 @@ pub const RULE_SKILL_MISSING_DESC: &str = "SKILL003-MISSING-DESCRIPTION";
 pub const RULE_LEGACY_CURSORRULES: &str = "RULE001-LEGACY-CURSORRULES";
 pub const RULE_COPILOT_WRONG_DIR: &str = "RULE003-COPILOT-WRONG-DIR";
 pub const RULE_PLUG_MISPLACED_HOOKS: &str = "PLUG002-MISPLACED-HOOKS";
+pub const RULE_PROMPT_ALLCAPS_BOOSTERS: &str = "PROMPT001-ALLCAPS-BOOSTERS";
+pub const RULE_PROMPT_VERIFICATION_RITUAL: &str = "PROMPT002-VERIFICATION-RITUAL";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiagSeverity {
@@ -366,6 +368,38 @@ fn validate_rule(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
             format!("Rule file is large (~{} tokens) and may cause context bloat.", a.tokens_est),
             "Trim to concise, checkable directives or convert to on-demand skill.",
         );
+    }
+
+    // Model-agnostic advisory prompt hygiene checks (INFO only: smaller/local models may still benefit from explicit scaffolding)
+    if let Ok(text) = fs::read_to_string(&a.path) {
+        let booster_hits = ["CRITICAL:", "IMPORTANT:", "MUST ALWAYS", "NEVER EVER", "DO NOT EVER"]
+            .iter()
+            .map(|m| text.matches(m).count())
+            .sum::<usize>();
+        if booster_hits >= 4 {
+            push_diag(
+                out,
+                DiagSeverity::Info,
+                RULE_PROMPT_ALLCAPS_BOOSTERS,
+                a,
+                format!(
+                    "Found {} ALL-CAPS prompt boosters (e.g. CRITICAL/IMPORTANT/MUST ALWAYS).",
+                    booster_hits
+                ),
+                "On frontier models, heavy ALL-CAPS emphasis often adds token overhead without accuracy gain; prefer calm, specific rules explaining why/when (keep explicit guardrails if targeting smaller local models).",
+            );
+        }
+        let lower = text.to_lowercase();
+        if lower.contains("double-check every") || lower.contains("verify twice") {
+            push_diag(
+                out,
+                DiagSeverity::Info,
+                RULE_PROMPT_VERIFICATION_RITUAL,
+                a,
+                "Rule contains redundant verification ritual phrasing ('double-check every' / 'verify twice').",
+                "Prefer deterministic tool checks (tests, linters) over repeated LLM self-verification prompts.",
+            );
+        }
     }
 }
 
