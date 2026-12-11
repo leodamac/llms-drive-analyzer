@@ -237,8 +237,16 @@ pub struct AiScanReport {
 }
 
 /// Returns cross-platform global directories where AI harnesses store configs, skills, plugins, and MCPs.
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// Discover existing directories and configuration files.
 pub fn discover_global_ai_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
+    if let Some(home) = codex_home() {
+        if home.is_dir() { roots.push(home); }
+    }
 
     if let Some(home) = dirs::home_dir() {
         for sub in [
@@ -268,9 +276,7 @@ pub fn discover_global_ai_roots() -> Vec<PathBuf> {
             ".config",
         ] {
             let p = home.join(sub);
-            if p.exists() {
-                roots.push(p);
-            }
+            if p.exists() && !roots.contains(&p) { roots.push(p); }
         }
         // Individual home dotfiles
         for file in [".claude.json", ".aider.conf.yml", ".goosehints"] {
@@ -543,11 +549,13 @@ pub fn classify_ai_path(path: &Path) -> Option<(AiHarness, AiArtifactKind)> {
     if full_lower.contains("/.hermes/") && (fname_lower == "config.yaml" || fname_lower == "config.yml") {
         return Some((AiHarness::Hermes, AiArtifactKind::McpConfig));
     }
-    if full_lower.contains("/.codex/") && (fname_lower == "config.toml" || fname_lower == "instructions.md") {
+    if (full_lower.contains("/.codex/") || codex_home().is_some_and(|home| path.starts_with(home)))
+        && matches!(fname_lower.as_str(), "config.toml" | "instructions.md")
+    {
         let kind = if fname_lower.ends_with(".md") {
             AiArtifactKind::Rule
         } else {
-            AiArtifactKind::Manifest
+            AiArtifactKind::McpConfig
         };
         return Some((AiHarness::OpenAiCodex, kind));
     }
@@ -656,6 +664,7 @@ struct ScanEnv {
 impl ScanEnv {
     fn detect() -> Self {
         let mut global_markers = Vec::new();
+        if let Some(home) = codex_home() { global_markers.push(format!("{}/", norm_lower(&home))); }
         if let Some(home) = dirs::home_dir() {
             let home_l = norm_lower(&home);
             for sub in [

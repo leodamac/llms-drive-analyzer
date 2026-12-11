@@ -12,7 +12,7 @@ pub const RULE_MCP_INVALID_JSON: &str = "MCP003-INVALID-JSON";
 pub const RULE_MCP_VSCODE_WRONG_KEY: &str = "MCP004-VSCODE-WRONG-KEY";
 pub const RULE_MCP_ZED_WRONG_KEY: &str = "MCP005-ZED-WRONG-KEY";
 pub const RULE_MCP_MISSING_TRANSPORT: &str = "MCP006-MISSING-TRANSPORT";
-pub const RULE_MCP_LEGACY_SERVERURL: &str = "MCP007-LEGACY-SERVERURL";
+const RULE_MCP_INVALID_TOML: &str = "MCP011-INVALID-TOML";
 pub const RULE_MCP_LEGACY_SSE: &str = "MCP008-LEGACY-SSE";
 pub const RULE_MCP_BROKEN_COMMAND: &str = "MCP009-BROKEN-COMMAND-PATH";
 pub const RULE_SKILL_MISSING_FM: &str = "SKILL001-MISSING-FRONTMATTER";
@@ -126,6 +126,27 @@ fn validate_mcp_config(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
         );
     }
 
+    if a.harness == AiHarness::OpenAiCodex && p.extension().is_some_and(|e| e == "toml") {
+        let Ok(document) = text.trim_start_matches('\u{feff}').parse::<toml_edit::DocumentMut>() else {
+            push_diag(out, DiagSeverity::Error, RULE_MCP_INVALID_TOML, a,
+                "Invalid Codex TOML configuration.", "Correct the TOML syntax in Codex config.toml.");
+            return;
+        };
+        if let Some(servers) = document.get("mcp_servers") {
+            if let Some(table) = servers.as_table_like() {
+                for (name, config) in table.iter() {
+                    let config = config.as_table_like();
+                    let field = |key| config.and_then(|t| t.get(key)).and_then(toml_edit::Item::as_str);
+                    validate_transport(a, out, name, field("command"), field("url"));
+                }
+            } else {
+                push_diag(out, DiagSeverity::Error, RULE_MCP_INVALID_TOML, a,
+                    "Codex mcp_servers must be a table.", "Declare each server as an mcp_servers entry.");
+            }
+        }
+        return;
+    }
+
     if a.path.to_lowercase().ends_with(".yaml") || a.path.to_lowercase().ends_with(".yml") {
         // Basic YAML check for Hermes / Continue / Trae
         if !text.contains("mcp_servers") && !text.contains("mcpServers") {
@@ -141,15 +162,21 @@ fn validate_mcp_config(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
         return;
     }
 
-    let val: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
+    let text = text.trim_start_matches('\u{feff}');
+    let parsed = if matches!(a.harness, AiHarness::VsCode | AiHarness::Zed) {
+        normalize_jsonc(text).and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    } else {
+        serde_json::from_str(text).ok()
+    };
+    let val: Value = match parsed {
+        Some(v) => v,
+        None => {
             push_diag(
                 out,
                 DiagSeverity::Error,
                 RULE_MCP_INVALID_JSON,
                 a,
-                format!("Invalid JSON syntax: {}", e),
+                "Invalid configuration syntax.",
                 "Fix JSON syntax (check trailing commas or unquoted keys).",
             );
             return;
@@ -193,61 +220,86 @@ fn validate_mcp_config(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
 
     if let Some(servers) = servers_obj {
         for (name, cfg) in servers {
-            let has_cmd = cfg.get("command").and_then(|v| v.as_str()).is_some();
-            let url = cfg
-                .get("url")
-                .or_else(|| cfg.get("serverUrl"))
-                .and_then(|v| v.as_str());
-
-            if !has_cmd && url.is_none() {
-                push_diag(
-                    out,
-                    DiagSeverity::Error,
-                    RULE_MCP_MISSING_TRANSPORT,
-                    a,
-                    format!("Server `{}` has neither `command` (stdio) nor `url` (HTTP).", name),
-                    "Define either `command` (+ optional `args`) or `url`.",
-                );
+            let command = cfg.get("command").and_then(|cmd| {
+                cmd.as_str().or_else(|| {
+                    if a.harness == AiHarness::Zed { cmd.get("path").and_then(Value::as_str) } else { None }
+                })
+            });
+            let url = cfg.get("url").or_else(|| cfg.get("serverUrl")).and_then(Value::as_str);
+            if a.harness == AiHarness::Antigravity && (cfg.get("sseUrl").is_some() || cfg.get("httpUrl").is_some()) {
+                push_diag(out, DiagSeverity::Error, RULE_MCP_LEGACY_SSE, a,
+                    format!("Server `{name}` uses a retired remote transport field."),
+                    "Use serverUrl for a Streamable HTTP endpoint.");
             }
+            validate_transport(a, out, name, command, url);
+        }
+    }
+}
 
-            if a.harness == AiHarness::Antigravity {
-                if cfg.get("serverUrl").is_some() {
-                    push_diag(
-                        out,
-                        DiagSeverity::Warning,
-                        RULE_MCP_LEGACY_SERVERURL,
-                        a,
-                        format!("Server `{}` uses legacy key `serverUrl`.", name),
-                        "Prefer `\"url\"` per current Antigravity MCP spec.",
-                    );
+// VS Code and Zed accept JSON with comments and trailing commas.
+fn normalize_jsonc(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = text.as_bytes().iter().copied().peekable();
+    let mut output = Vec::with_capacity(text.len());
+    let mut string = false;
+    let mut trailing = None;
+    while let Some(byte) = bytes.next() {
+        if string {
+            output.push(byte);
+            if byte == b'\\' {
+                output.push(bytes.next()?);
+            } else if byte == b'"' {
+                string = false;
+            }
+            continue;
+        }
+        match (byte, bytes.peek()) {
+            (b'/', Some(b'/')) => {
+                output.push(b' ');
+                for b in bytes.by_ref() {
+                    if b == b'\n' { break; }
                 }
-                if let Some(u) = url {
-                    if u.ends_with("/sse") {
-                        push_diag(
-                            out,
-                            DiagSeverity::Error,
-                            RULE_MCP_LEGACY_SSE,
-                            a,
-                            format!("Server `{}` points to legacy `/sse` endpoint ({}).", name, u),
-                            "Antigravity requires Streamable HTTP (`/mcp`) or a stdio bridge like `mcp-remote`.",
-                        );
+            }
+            (b'/', Some(b'*')) => {
+                bytes.next();
+                loop {
+                    if bytes.next()? == b'*' && bytes.peek() == Some(&b'/') {
+                        bytes.next();
+                        break;
                     }
                 }
+                output.push(b' ');
             }
-
-            if let Some(cmd) = cfg.get("command").and_then(|v| v.as_str()) {
-                let cmd_path = Path::new(cmd);
-                if (cmd.contains('/') || cmd.contains('\\')) && !cmd_path.exists() {
-                    push_diag(
-                        out,
-                        DiagSeverity::Error,
-                        RULE_MCP_BROKEN_COMMAND,
-                        a,
-                        format!("Server `{}` command path does not exist: {}", name, cmd),
-                        "Update `command` to a valid executable path or binary on PATH.",
-                    );
+            (b, _) if b.is_ascii_whitespace() => output.push(b),
+            (b, _) => {
+                if matches!(b, b'}' | b']') {
+                    if let Some(index) = trailing {
+                        output[index] = b' ';
+                    }
                 }
+                trailing = (b == b',' && output.iter().rev().find(|c| !c.is_ascii_whitespace())
+                    .is_some_and(|c| !matches!(c, b'{' | b'[' | b',' | b':'))).then_some(output.len());
+                string = b == b'"';
+                output.push(b);
             }
+        }
+    }
+    Some(output)
+}
+
+fn validate_transport(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>, name: &str, command: Option<&str>, url: Option<&str>) {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+    let command = command.filter(|s| !s.trim().is_empty());
+    if command.is_none() && url.is_none_or(|s| s.trim().is_empty()) {
+        push_diag(out, DiagSeverity::Error, RULE_MCP_MISSING_TRANSPORT, a,
+            format!("Server `{name}` has neither a command nor a remote URL."),
+            "Define a local command with optional arguments, or a supported remote endpoint.");
+    }
+    if let Some(cmd) = command {
+        let is_literal = !cmd.contains('$') && !cmd.contains('%') && !cmd.starts_with('~');
+        if is_literal && Path::new(cmd).is_absolute() && !Path::new(cmd).is_file() {
+            push_diag(out, DiagSeverity::Error, RULE_MCP_BROKEN_COMMAND, a,
+                format!("Server `{name}` has an executable path that does not exist."),
+                "Update command to a valid executable path or a binary on PATH.");
         }
     }
 }
@@ -535,4 +587,27 @@ mod tests {
         assert_eq!(report.errors, 1);
         assert_eq!(report.diagnostics[0].rule_id, RULE_MCP_VSCODE_WRONG_KEY);
     }
+    #[test]
+    fn validates_installed_client_formats() {
+        let dir = tempdir().unwrap();
+        for (name, harness, content, expected) in [
+            ("config.toml", AiHarness::OpenAiCodex, "[mcp_servers.demo]\ncommand = 'node'\n", None),
+            ("config.toml", AiHarness::OpenAiCodex, "[mcp_servers.demo]\nargs = []\n", Some(RULE_MCP_MISSING_TRANSPORT)),
+            ("config.toml", AiHarness::OpenAiCodex, "[mcp_servers", Some(RULE_MCP_INVALID_TOML)),
+            ("mcp_config.json", AiHarness::Antigravity, r#"{"mcpServers":{"demo":{"serverUrl":"https://example.test/mcp"}}}"#, None),
+            ("mcp.json", AiHarness::VsCode, r#"{/* comment */"servers":{"demo":{"url":"https://example.test/mcp",},},}"#, None),
+            ("settings.json", AiHarness::Zed, r#"{"context_servers":{"demo":{"command":{"path":"node","args":[]}}}}"#, None),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, content).unwrap();
+            let artifact: AiArtifact = serde_json::from_value(serde_json::json!({
+                "path": path, "canonical_name": name, "harness": harness, "kind": AiArtifactKind::McpConfig,
+                "scope": AiScope::Global, "size_bytes": content.len(), "mtime": 0, "lines": 1,
+                "tokens_est": 1, "is_symlink": false
+            })).unwrap();
+            let findings = run_doctor(&[artifact]);
+            assert_eq!(findings.diagnostics.first().map(|d| d.rule_id.as_str()), expected);
+        }
+    }
+
 }

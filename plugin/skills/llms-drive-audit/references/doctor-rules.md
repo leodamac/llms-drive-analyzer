@@ -8,8 +8,6 @@ Detailed specification rationale and remediation steps for every diagnostic emit
 - **`MCP004-VSCODE-WRONG-KEY`** (`ERROR`): VS Code `mcp.json` requires top-level `"servers"`, not `"mcpServers"`. **Fix:** Rename `"mcpServers"` to `"servers"`.
 - **`MCP005-ZED-WRONG-KEY`** (`ERROR`): Zed `settings.json` requires `"context_servers"`, not `"mcpServers"`. **Fix:** Move entries under `"context_servers"`.
 - **`MCP006-MISSING-TRANSPORT`** (`ERROR`): Server entry defines neither `"command"` (stdio) nor `"url"` (Streamable HTTP).
-- **`MCP007-LEGACY-SERVERURL`** (`WARN`): Uses legacy `"serverUrl"` key in Antigravity. **Fix:** Rename to `"url"`.
-- **`MCP008-LEGACY-SSE`** (`ERROR`): Points to deprecated HTTP+SSE `/sse` endpoint in Antigravity. **Fix:** Use Streamable HTTP (`/mcp`) or a stdio bridge like `mcp-remote`.
 - **`MCP009-BROKEN-COMMAND-PATH`** (`ERROR`): Explicit executable path in `"command"` does not exist on disk.
 
 ## Skill Rules (Anthropic / `agentskills.io` Spec)
@@ -25,3 +23,5 @@ Detailed specification rationale and remediation steps for every diagnostic emit
 - **`RULE003-COPILOT-WRONG-DIR`** (`ERROR`): `copilot-instructions.md` outside `.github/`.
 - **`RULE004-INVALID-TRIGGER`** (`ERROR`): Invalid Antigravity rule `trigger` (allowed: `always_on`, `model_decision`, `glob`, `manual`).
 - **`RULE005-CONTEXT-BLOAT`** (`WARN`): Rule file exceeds ~4,000 tokens. Trim or convert to an on-demand skill.
+- **MCP008-LEGACY-SSE** (ERROR) Antigravity uses a retired `sseUrl` or `httpUrl` field. Set `serverUrl` to the documented Streamable HTTP endpoint.
+- **MCP011-INVALID-TOML** (ERROR) Codex MCP configuration is invalid TOML or declares `mcp_servers` as something other than a table.

@@ -67,20 +67,17 @@ const MAX_DIFF_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Computes a git-style unified diff + structured lines between two text files using `similar`.
 pub fn compute_file_diff(path_a: &str, path_b: &str) -> Result<(String, Vec<DiffLine>)> {
-    for p in [path_a, path_b] {
-        let len = fs::metadata(p)
-            .with_context(|| format!("Failed reading metadata for {}", p))?
-            .len();
-        if len > MAX_DIFF_BYTES {
-            anyhow::bail!("File {} ({} bytes) exceeds 2 MiB diff limit", p, len);
-        }
-    }
-    let text_a = fs::read_to_string(path_a)
-        .with_context(|| format!("Failed reading {}", path_a))?;
-    let text_b = fs::read_to_string(path_b)
-        .with_context(|| format!("Failed reading {}", path_b))?;
-
-    let diff = TextDiff::from_lines(&text_a, &text_b);
+    let read_text = |path| -> Result<String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let file = fs::File::open(path).with_context(|| format!("Failed opening {path}"))?;
+        file.take(MAX_DIFF_BYTES + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() as u64 <= MAX_DIFF_BYTES, "File exceeds 2 MiB diff limit");
+        String::from_utf8(bytes).context("Diff requires UTF-8 text")
+    };
+    let text_a = read_text(path_a)?;
+    let text_b = read_text(path_b)?;
+    let diff = TextDiff::configure().timeout(std::time::Duration::from_secs(2)).diff_lines(&text_a, &text_b);
     let unified = diff
         .unified_diff()
         .context_radius(3)
@@ -106,7 +103,7 @@ pub fn compute_file_diff(path_a: &str, path_b: &str) -> Result<(String, Vec<Diff
 }
 
 /// Analyzes multi-harness overlaps, symlinks, precedence shadowing, and content drift.
-pub fn analyze_multi_harness(artifacts: &[AiArtifact]) -> MultiHarnessReport {
+pub fn analyze_multi_harness(artifacts: &[AiArtifact], include_diffs: bool) -> MultiHarnessReport {
     let mut by_key: HashMap<(String, AiArtifactKind), Vec<&AiArtifact>> = HashMap::new();
     for a in artifacts {
         if a.kind == AiArtifactKind::LocalModel {
@@ -141,8 +138,11 @@ pub fn analyze_multi_harness(artifacts: &[AiArtifact]) -> MultiHarnessReport {
                 // Content drift! Compute git diff between newest and oldest.
                 let newest = &sorted[0].path;
                 let oldest = &sorted[sorted.len() - 1].path;
-                let (udiff, dlines) = compute_file_diff(oldest, newest)
-                    .unwrap_or_else(|_| (String::new(), Vec::new()));
+                let (udiff, dlines) = if include_diffs {
+                    compute_file_diff(oldest, newest).map(|(diff, lines)| (Some(diff), lines)).unwrap_or_default()
+                } else {
+                    (None, Vec::new())
+                };
                 (
                     OverlapKind::DriftedMultiHarness,
                     format!(
@@ -150,7 +150,7 @@ pub fn analyze_multi_harness(artifacts: &[AiArtifact]) -> MultiHarnessReport {
                         sorted.len(),
                         newest
                     ),
-                    Some(udiff),
+                    udiff,
                     dlines,
                 )
             } else if any_symlink && harnesses_set.len() > 1 {
@@ -275,21 +275,43 @@ pub fn toggle_antigravity_plugin(
         .as_object_mut()
         .context("`plugins` in config.json is not an object")?;
 
-    plugins.insert(plugin_dir_name.to_string(), json!({ "enabled": enabled }));
-
-    if let Some(parent) = config_json_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_path = config_json_path.with_extension("json.tmp");
-    fs::write(&tmp_path, serde_json::to_string_pretty(&root)?)?;
-    fs::rename(&tmp_path, config_json_path)?;
-    Ok(())
+    let plugin = plugins.entry(plugin_dir_name.to_string()).or_insert_with(|| json!({}));
+    plugin.as_object_mut().context("Plugin settings must be an object")?
+        .insert("enabled".to_string(), json!(enabled));
+    write_atomically(config_json_path, |file| {
+        serde_json::to_writer_pretty(file, &root)?;
+        Ok(())
+    })
 }
 
-/// Synchronizes a drifted file from `source` to `target`.
+/// Synchronizes a drifted file from source to target through a sibling temporary file.
 pub fn sync_drift_file(source: &Path, target: &Path) -> Result<()> {
-    fs::copy(source, target)
-        .with_context(|| format!("Failed syncing {} -> {}", source.display(), target.display()))?;
+    let mut source = fs::File::open(source)?;
+    write_atomically(target, |file| {
+        std::io::copy(&mut source, file)?;
+        Ok(())
+    })
+}
+
+fn write_atomically(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let original = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Some(metadata),
+        Ok(_) => anyhow::bail!("Destination must be a regular file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    write(staged.as_file_mut())?;
+    if let Some(metadata) = original {
+        staged.as_file().set_permissions(metadata.permissions())?;
+        staged.as_file().sync_all()?;
+        staged.persist(path)?;
+    } else {
+        staged.as_file().sync_all()?;
+        staged.persist_noclobber(path)?;
+    }
     Ok(())
 }
 

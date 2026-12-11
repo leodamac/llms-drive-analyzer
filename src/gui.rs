@@ -872,7 +872,14 @@ impl eframe::App for LlmsAnalyzerApp {
                     }
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!st.running, egui::Button::new("Install & Restart"))
+                            .add_enabled(
+                                !st.running,
+                                egui::Button::new(if rel.uses_setup {
+                                    "Open installer"
+                                } else {
+                                    "Install & Restart"
+                                }),
+                            )
                             .clicked()
                         {
                             updater::install_update_bg(rel.clone(), Arc::clone(&self.update_install));

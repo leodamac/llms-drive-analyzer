@@ -31,6 +31,7 @@ pub fn request_ecosystem_advice(
     hw: Option<&HardwareReport>,
     req: &LlmRequest,
 ) -> Result<LlmAdviceResponse> {
+    let goal: String = req.goal.chars().take(1000).collect();
     let summary = json!({
         "mode": bundle.scan.mode,
         "total_artifacts": bundle.scan.total_artifacts,
@@ -38,13 +39,15 @@ pub fn request_ecosystem_advice(
         "by_harness": bundle.scan.by_harness,
         "doctor_errors": bundle.doctor.errors,
         "doctor_warnings": bundle.doctor.warnings,
-        "top_diagnostics": bundle.doctor.diagnostics.iter().take(20).collect::<Vec<_>>(),
+        "top_diagnostics": bundle.doctor.diagnostics.iter().take(12).map(|d| json!({
+            "severity": d.severity.as_str(), "rule": d.rule_id, "harness": d.harness
+        })).collect::<Vec<_>>(),
         "drifted_groups": bundle.multi_harness.drifted_count,
         "mirrored_groups": bundle.multi_harness.mirrored_count,
         "hardware": hw.map(|h| json!({
-            "cpu": h.cpu_brand,
+            "cpu": h.cpu_brand.chars().take(100).collect::<String>(),
             "ram_gb": h.ram_total_gb,
-            "gpus": h.gpus,
+            "gpu_count": h.gpus.len(),
             "ram_bw_gb_s": h.benchmark.ram_bandwidth_gb_s,
             "disk_cold_mb_s": h.benchmark.disk_cold_read_mb_s,
             "disk_cached_mb_s": h.benchmark.disk_cached_read_mb_s,
@@ -53,8 +56,8 @@ pub fn request_ecosystem_advice(
 
     let prompt = format!(
         "Goal: {}\n\nAudit Summary JSON:\n{}\n\nProvide concise, actionable recommendations to fix Config Doctor errors, resolve multi-harness drift safely, and optimize local LLM usage.",
-        req.goal,
-        serde_json::to_string_pretty(&summary)?
+        goal,
+        serde_json::to_string(&summary)?
     );
 
     let (url, body, auth_header) = match req.provider.to_lowercase().as_str() {

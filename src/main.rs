@@ -4,6 +4,7 @@
 mod ai;
 mod gui;
 mod hardware;
+mod installer;
 mod llm;
 mod logger;
 mod mcp;
@@ -75,7 +76,13 @@ enum Commands {
         port: u16,
     },
     /// Run the MCP stdio server
-    Mcp,
+    Mcp {
+        /// Allow user-approved changes to audited files and local exports
+        #[arg(long)]
+        allow_changes: bool,
+    },
+    #[command(hide = true)]
+    InstallerCodexConfig { input: PathBuf, output: PathBuf },
 }
 
 #[cfg(windows)]
@@ -86,7 +93,7 @@ fn attach_parent_console_if_cli() {
         fn AttachConsole(dwProcessId: u32) -> i32;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "mcp") {
+    if args.is_empty() || matches!(args[0].as_str(), "mcp" | "installer-codex-config") {
         return;
     }
     unsafe {
@@ -104,6 +111,9 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command.unwrap_or(Commands::Gui) {
+        Commands::InstallerCodexConfig { input, output } => {
+            installer::prepare_codex_config(&input, &output)?;
+        }
         Commands::Scan { deep, roots } => {
             let bundle = ai::run_audit(deep, &roots);
             println!(
@@ -235,7 +245,7 @@ fn main() -> Result<()> {
         },
         Commands::Gui => gui::run_native_gui()?,
         Commands::Web { port } => server::run_server(port)?,
-        Commands::Mcp => mcp::run_mcp_stdio()?,
+        Commands::Mcp { allow_changes } => mcp::run_mcp_stdio(allow_changes)?,
     }
     Ok(())
 }

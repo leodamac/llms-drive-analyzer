@@ -1,6 +1,10 @@
 # Installing `llms-drive-analyzer` Plugin or MCP-Only
 
-The plugin bundle (`llms-drive-analyzer-plugin.zip`) is OS-agnostic and does not embed any binary. Install the `llms-drive-analyzer` binary for your OS (or build with `cargo build --release`) and place it on your `PATH`.
+On Windows, download `llms-drive-analyzer-setup.exe` from Releases and select the IDE integration component. On the next page, check the clients you want to connect. Codex, Google Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, VS Code and Zed all launch the same installed MCP executable. Setup writes each registration in the client's user configuration. The default application folder is `%LOCALAPPDATA%\Programs\LLMs Drive Analyzer`.
+
+Use **Configure IDE Plugins & MCP** from the Start menu to connect the installed executable to your IDEs. Existing plugin folders and existing MCP registrations under the same server name are kept. On uninstall, unchanged MCP configurations are restored to their original contents. If you edited a configuration after setup, it is kept as-is. Remove the Drive Analyzer registration manually if it is still present in that edited file.
+
+For a source build, use the files in this directory, build with `cargo build --release`, and place the resulting binary on your `PATH`.
 
 ## 1. Antigravity / Gemini CLI (Full Plugin: MCP + Rules + Skill)
 Extract into `~/.gemini/config/plugins/llms-drive-analyzer/` or register via `plugins.json`.
