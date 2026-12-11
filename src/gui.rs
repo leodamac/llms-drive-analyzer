@@ -252,19 +252,39 @@ impl eframe::App for LlmsAnalyzerApp {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            if let Some((msg, is_err)) = &self.banner {
-                let color = if *is_err { pal.rose } else { pal.green };
-                ui.label(RichText::new(msg).color(color).strong());
-                ui.add_space(6.0);
+        if let Some((msg, is_err)) = self.banner.clone() {
+            let mut dismiss = false;
+            egui::Area::new(ui.make_persistent_id("status_toast"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(pal.card_bg_2)
+                        .stroke(Stroke::new(1.0, if is_err { pal.rose } else { pal.green }))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let color = if is_err { pal.rose } else { pal.green };
+                                ui.label(RichText::new(&msg).color(color).strong());
+                                if ui.small_button("Dismiss").clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                });
+            if dismiss {
+                self.banner = None;
             }
+        }
 
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::Frame::new()
                 .fill(pal.card_bg)
                 .stroke(Stroke::new(1.0, pal.border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("LLMs Drive Analyzer").strong().size(18.0));
                         ui.add_space(10.0);
@@ -543,6 +563,7 @@ fn render_artifacts(
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&a.canonical_name).strong());
                     ui.label(RichText::new(a.harness.as_str()).color(pal.accent).small());
@@ -602,6 +623,7 @@ fn render_doctor(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, pal
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(d.severity.as_str()).color(sev_color).strong());
                     ui.label(RichText::new(&d.rule_id).monospace().small());
@@ -655,6 +677,7 @@ fn render_drift(
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&g.canonical_name).strong());
                     ui.label(RichText::new(g.overlap_kind.as_str()).color(badge_color).small());
@@ -709,6 +732,7 @@ fn render_hardware(ui: &mut egui::Ui, hw: Option<&HardwareReport>, pal: Palette)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(RichText::new(format!("{} ({}) - {}", hw.os, hw.arch, hw.cpu_brand)).strong());
             ui.label(
                 RichText::new(format!(
