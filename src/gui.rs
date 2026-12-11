@@ -128,6 +128,7 @@ struct LlmsAnalyzerApp {
     update_install: Arc<Mutex<UpdateInstallState>>,
     theme_mode: ThemeMode,
     ui_scale: f32,
+    settings_open: bool,
     subtab: usize,
     filter: String,
     visible_limit: usize,
@@ -150,6 +151,7 @@ impl Default for LlmsAnalyzerApp {
             update_install: Arc::new(Mutex::new(UpdateInstallState::default())),
             theme_mode: ThemeMode::System,
             ui_scale: 1.0,
+            settings_open: false,
             subtab: 0,
             filter: String::new(),
             visible_limit: 150,
@@ -285,9 +287,14 @@ impl eframe::App for LlmsAnalyzerApp {
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         ui.label(RichText::new("LLMs Drive Analyzer").strong().size(18.0));
-                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!("v{}", updater::CURRENT_VERSION))
+                                .small()
+                                .color(pal.muted),
+                        );
+                        ui.add_space(12.0);
                         if ui
                             .add_enabled(!is_scanning, egui::Button::new("Scan AI (Normal)"))
                             .clicked()
@@ -300,57 +307,11 @@ impl eframe::App for LlmsAnalyzerApp {
                         {
                             self.start_scan(true);
                         }
-                        if ui.button("Check Update").clicked() {
-                            self.start_update_check();
-                        }
-                        if let Some(bundle) = &self.bundle {
-                            if ui.button("Copy Result").clicked() {
-                                let md = render_summary_markdown(bundle, self.hardware.as_ref());
-                                ui.ctx().copy_text(md);
-                                self.banner = Some(("Copied audit summary (Markdown) to clipboard.".to_string(), false));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Settings").clicked() {
+                                self.settings_open = !self.settings_open;
                             }
-                            if ui.button("Export Agent Wiki (OKF)").clicked() {
-                                let out_dir = dirs::data_local_dir()
-                                    .unwrap_or_else(std::env::temp_dir)
-                                    .join("llms-drive-analyzer")
-                                    .join("ai-wiki");
-                                match export_okf_wiki(&out_dir, bundle, self.hardware.as_ref()) {
-                                    Ok(p) => {
-                                        let p_str = p.to_string_lossy().into_owned();
-                                        ui.ctx().copy_text(p_str.clone());
-                                        self.banner = Some((format!("Exported OKF Wiki to {} (path copied)", p_str), false));
-                                    }
-                                    Err(e) => {
-                                        self.banner = Some((format!("Wiki export failed: {}", e), true));
-                                    }
-                                }
-                            }
-                        }
-
-                        ui.add_space(12.0);
-                        // Accessibility & OS Appearance controls
-                        egui::ComboBox::from_id_salt("theme_selector")
-                            .selected_text(match self.theme_mode {
-                                ThemeMode::System => "Theme: OS",
-                                ThemeMode::Dark => "Theme: Dark",
-                                ThemeMode::Light => "Theme: Light",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.theme_mode, ThemeMode::System, "OS System");
-                                ui.selectable_value(&mut self.theme_mode, ThemeMode::Dark, "Dark");
-                                ui.selectable_value(&mut self.theme_mode, ThemeMode::Light, "Light");
-                            });
-                        if ui.small_button("A-").clicked() {
-                            self.ui_scale = (self.ui_scale - 0.1).clamp(0.85, 1.5);
-                        }
-                        ui.label(
-                            RichText::new(format!("{}%", (self.ui_scale * 100.0).round() as i32))
-                                .small()
-                                .color(pal.muted),
-                        );
-                        if ui.small_button("A+").clicked() {
-                            self.ui_scale = (self.ui_scale + 0.1).clamp(0.85, 1.5);
-                        }
+                        });
                     });
 
                     if is_scanning {
@@ -375,14 +336,47 @@ impl eframe::App for LlmsAnalyzerApp {
 
                     if let Some(bundle) = &self.bundle {
                         let rep = &bundle.scan;
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Mode: {} | Artifacts: {} | Est. Tokens: {} | Time: {:.2}s",
-                                rep.mode, rep.total_artifacts, rep.total_tokens_est, rep.scan_seconds
-                            ))
-                            .color(pal.muted),
-                        );
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Mode: {} | Artifacts: {} | Est. Tokens: {} | Time: {:.2}s",
+                                    rep.mode, rep.total_artifacts, rep.total_tokens_est, rep.scan_seconds
+                                ))
+                                .color(pal.muted),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Export Agent Wiki (OKF)").clicked() {
+                                    let out_dir = dirs::data_local_dir()
+                                        .unwrap_or_else(std::env::temp_dir)
+                                        .join("llms-drive-analyzer")
+                                        .join("ai-wiki");
+                                    match export_okf_wiki(&out_dir, bundle, self.hardware.as_ref()) {
+                                        Ok(p) => {
+                                            let p_str = p.to_string_lossy().into_owned();
+                                            ui.ctx().copy_text(p_str.clone());
+                                            self.banner = Some((
+                                                format!("Exported OKF Wiki to {} (path copied)", p_str),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.banner = Some((format!("Wiki export failed: {}", e), true));
+                                        }
+                                    }
+                                }
+                                if ui.small_button("Copy Result").clicked() {
+                                    let md = render_summary_markdown(bundle, self.hardware.as_ref());
+                                    ui.ctx().copy_text(md);
+                                    self.banner = Some((
+                                        "Copied audit summary (Markdown) to clipboard.".to_string(),
+                                        false,
+                                    ));
+                                }
+                            });
+                        });
 
                         if rep.offer_deep_scan && !is_scanning {
                             ui.add_space(8.0);
@@ -484,6 +478,52 @@ impl eframe::App for LlmsAnalyzerApp {
                     }
                 });
         });
+
+        // Settings & Preferences Modal (Appearance, Accessibility, Updates)
+        if self.settings_open {
+            let mut open = self.settings_open;
+            egui::Window::new("Settings & Preferences")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(RichText::new("Appearance").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Theme:");
+                        ui.selectable_value(&mut self.theme_mode, ThemeMode::System, "OS System");
+                        ui.selectable_value(&mut self.theme_mode, ThemeMode::Dark, "Dark");
+                        ui.selectable_value(&mut self.theme_mode, ThemeMode::Light, "Light");
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Accessibility").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Text scale:");
+                        if ui.small_button("A-").clicked() {
+                            self.ui_scale = (self.ui_scale - 0.1).clamp(0.85, 1.5);
+                        }
+                        ui.label(format!("{}%", (self.ui_scale * 100.0).round() as i32));
+                        if ui.small_button("A+").clicked() {
+                            self.ui_scale = (self.ui_scale + 0.1).clamp(0.85, 1.5);
+                        }
+                        if ui.small_button("Reset").clicked() {
+                            self.ui_scale = 1.0;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Updates").strong());
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Installed version: v{}", updater::CURRENT_VERSION));
+                        if ui.button("Check for Updates").clicked() {
+                            self.start_update_check();
+                        }
+                    });
+                });
+            self.settings_open = open;
+        }
 
         // Self-Update Modal
         if let Some(rel) = self.available_update.clone() {
