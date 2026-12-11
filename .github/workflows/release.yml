@@ -136,7 +136,7 @@ jobs:
           APP_VERSION: ${{ steps.semver.outputs.version }}
         run: cargo build --release
 
-      - name: Package OS-agnostic AI Plugin bundle & SHA256SUMS
+      - name: Package OS-agnostic AI Plugin, Windows Installer Pack & SHA256SUMS
         if: steps.semver.outputs.should_release == 'true'
         shell: pwsh
         run: |
@@ -144,11 +144,20 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item -Recurse -Force "plugin/*" $stage
           Compress-Archive -Path $stage -DestinationPath "target/release/llms-drive-analyzer-plugin.zip" -Force
+
+          $winStage = "target/release/win-installer-stage/llms-drive-analyzer-windows"
+          New-Item -ItemType Directory -Force -Path $winStage | Out-Null
+          Copy-Item -Recurse -Force "plugin/*" $winStage
+          Copy-Item -Force "target/release/llms-drive-analyzer.exe" $winStage
+          Compress-Archive -Path $winStage -DestinationPath "target/release/llms-drive-analyzer-windows-installer.zip" -Force
+
           $exeHash = (Get-FileHash "target/release/llms-drive-analyzer.exe" -Algorithm SHA256).Hash.ToLower()
           $zipHash = (Get-FileHash "target/release/llms-drive-analyzer-plugin.zip" -Algorithm SHA256).Hash.ToLower()
+          $winHash = (Get-FileHash "target/release/llms-drive-analyzer-windows-installer.zip" -Algorithm SHA256).Hash.ToLower()
           @(
             "$exeHash  llms-drive-analyzer.exe"
             "$zipHash  llms-drive-analyzer-plugin.zip"
+            "$winHash  llms-drive-analyzer-windows-installer.zip"
           ) | Set-Content -Path "target/release/SHA256SUMS.txt" -Encoding utf8
 
       - name: Publish GitHub Release
@@ -162,6 +171,7 @@ jobs:
           files: |
             target/release/llms-drive-analyzer.exe
             target/release/llms-drive-analyzer-plugin.zip
+            target/release/llms-drive-analyzer-windows-installer.zip
             target/release/SHA256SUMS.txt
             plugin/mcp_config.json
             plugin/vscode-mcp.json
