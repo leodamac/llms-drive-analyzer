@@ -1,10 +1,12 @@
 //! Cohesive AI Ecosystem domain: cross-platform discovery, config validation, and multi-harness drift.
 
+pub mod backup;
 pub mod catalog;
 pub mod drift;
 pub mod validator;
 pub mod wiki;
 
+pub use backup::{create_backup, delete_backup, list_backups, restore_backup, BackupEntry};
 pub use catalog::{AiScanProgress, AiScanReport};
 pub use drift::{compute_file_diff, sync_drift_file, MultiHarnessReport, OverlapKind};
 pub use validator::{DiagSeverity, DoctorReport};
