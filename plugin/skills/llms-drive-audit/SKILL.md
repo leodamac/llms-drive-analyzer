@@ -16,7 +16,7 @@ Use this workflow whenever the user wants to audit, clean, deduplicate, troubles
 
 ## 2. Config Doctor (Spec Linter)
 1. Call `run_ai_doctor` to surface `ERROR`, `WARN`, and `INFO` diagnostics across MCPs, plugins, skills, rules, and hooks.
-2. Prioritize `ERROR` findings first (hardcoded secrets, wrong MCP root key like `mcpServers` in VS Code/Zed, legacy `/sse` in Antigravity, misplaced `hooks/hooks.json`, missing `SKILL.md` frontmatter).
+2. Prioritize `ERROR` findings first. For full rule definitions, spec rationale, and exact remediations, see [references/doctor-rules.md](./references/doctor-rules.md).
 
 ## 3. Multi-Harness Drift & Deduplication
 1. Inspect `multi_harness.groups` from the scan result.

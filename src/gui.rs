@@ -3,8 +3,9 @@
 //! accessibility font scaling, live scan progress, and self-updater modal.
 
 use crate::ai::{
-    export_okf_wiki, render_summary_markdown, run_audit_with_progress, sync_drift_file,
-    AiAuditBundle, AiScanProgress, DiagSeverity, OverlapKind,
+    create_backup, delete_backup, export_okf_wiki, list_backups, render_summary_markdown,
+    restore_backup, run_audit_with_progress, sync_drift_file, AiAuditBundle, AiScanProgress,
+    BackupEntry, DiagSeverity, OverlapKind,
 };
 use crate::hardware::{probe_hardware_and_capacity, HardwareReport};
 use crate::llm::{request_ecosystem_advice, LlmRequest};
@@ -24,6 +25,7 @@ enum NavPage {
     Drift,
     Hardware,
     Advisor,
+    Backups,
     Settings,
 }
 
@@ -145,6 +147,7 @@ struct LlmsAnalyzerApp {
     llm_running: Arc<Mutex<bool>>,
     llm_ready: Arc<Mutex<Option<std::result::Result<String, String>>>>,
     llm_advice: Option<String>,
+    backups: Vec<BackupEntry>,
     theme_mode: ThemeMode,
     ui_scale: f32,
     scan_deep: bool,
@@ -176,6 +179,7 @@ impl Default for LlmsAnalyzerApp {
             llm_running: Arc::new(Mutex::new(false)),
             llm_ready: Arc::new(Mutex::new(None)),
             llm_advice: None,
+            backups: list_backups(),
             theme_mode: ThemeMode::System,
             ui_scale: 1.0,
             scan_deep: false,
@@ -189,6 +193,9 @@ impl Default for LlmsAnalyzerApp {
 
 impl LlmsAnalyzerApp {
     fn start_scan(&mut self, deep: bool) {
+        if !matches!(self.page, NavPage::Artifacts | NavPage::Doctor | NavPage::Drift) {
+            self.page = NavPage::Artifacts;
+        }
         let mut running = self.scanning.lock();
         if *running {
             return;
@@ -421,6 +428,16 @@ impl eframe::App for LlmsAnalyzerApp {
                     self.page = NavPage::Advisor;
                 }
                 if ui
+                    .selectable_label(
+                        self.page == NavPage::Backups,
+                        format!("Backups & Restore ({})", self.backups.len()),
+                    )
+                    .clicked()
+                {
+                    self.backups = list_backups();
+                    self.page = NavPage::Backups;
+                }
+                if ui
                     .selectable_label(self.page == NavPage::Settings, "Settings & Updates")
                     .clicked()
                 {
@@ -571,9 +588,18 @@ impl eframe::App for LlmsAnalyzerApp {
                     NavPage::Doctor => render_doctor(ui, self.bundle.as_ref(), &q, pal),
                     NavPage::Drift => {
                         if let Some((src, dst)) = render_drift(ui, self.bundle.as_ref(), &q, pal) {
-                            match sync_drift_file(Path::new(&src), Path::new(&dst)) {
+                            let dst_p = Path::new(&dst);
+                            let _ = create_backup(dst_p, "gui", &format!("Sync from {}", src));
+                            match sync_drift_file(Path::new(&src), dst_p) {
                                 Ok(()) => {
-                                    self.banner = Some((format!("Synced {} -> {}", src, dst), false));
+                                    self.backups = list_backups();
+                                    self.banner = Some((
+                                        format!(
+                                            "Synced {} -> {} (backup saved in Backups & Restore)",
+                                            src, dst
+                                        ),
+                                        false,
+                                    ));
                                     self.start_scan(false);
                                 }
                                 Err(e) => {
@@ -691,6 +717,80 @@ impl eframe::App for LlmsAnalyzerApp {
                                 });
                         }
                     }
+                    NavPage::Backups => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Backups & Restore").strong().size(16.0));
+                            if ui.small_button("Refresh").clicked() {
+                                self.backups = list_backups();
+                            }
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Every file modified by an AI agent (MCP) or by you in the GUI is automatically backed up here.",
+                            )
+                            .small()
+                            .color(pal.muted),
+                        );
+                        ui.add_space(8.0);
+                        if self.backups.is_empty() {
+                            ui.label(RichText::new("No backups yet.").color(pal.muted));
+                        } else {
+                            let mut restore_item: Option<BackupEntry> = None;
+                            let mut delete_item: Option<BackupEntry> = None;
+                            for b in &self.backups {
+                                egui::Frame::new()
+                                    .fill(pal.card_bg)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&b.id).strong());
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "actor: {} · {} bytes · {}",
+                                                    b.actor, b.size_bytes, b.reason
+                                                ))
+                                                .small()
+                                                .color(pal.muted),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui.small_button("Delete Permanently").clicked() {
+                                                    delete_item = Some(b.clone());
+                                                }
+                                                if ui.small_button("Restore").clicked() {
+                                                    restore_item = Some(b.clone());
+                                                }
+                                            });
+                                        });
+                                        ui.label(RichText::new(&b.original_path).monospace().small().color(pal.muted));
+                                    });
+                                ui.add_space(4.0);
+                            }
+                            if let Some(entry) = restore_item {
+                                match restore_backup(&entry) {
+                                    Ok(()) => {
+                                        self.banner = Some((format!("Restored {}", entry.original_path), false));
+                                    }
+                                    Err(e) => {
+                                        self.banner = Some((format!("Restore failed: {}", e), true));
+                                    }
+                                }
+                            }
+                            if let Some(entry) = delete_item {
+                                match delete_backup(&entry) {
+                                    Ok(()) => {
+                                        self.backups = list_backups();
+                                        self.banner = Some((format!("Deleted backup {}", entry.id), false));
+                                    }
+                                    Err(e) => {
+                                        self.banner = Some((format!("Delete failed: {}", e), true));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     NavPage::Settings => {
                         egui::Frame::new()
                             .fill(pal.card_bg)
@@ -789,6 +889,19 @@ impl eframe::App for LlmsAnalyzerApp {
     }
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
 fn render_artifacts(
     ui: &mut egui::Ui,
     bundle: Option<&AiAuditBundle>,
@@ -812,10 +925,10 @@ fn render_artifacts(
     let mut shown = 0usize;
     for a in &bundle.scan.artifacts {
         if !q.is_empty()
-            && !a.path.to_lowercase().contains(q)
-            && !a.harness.as_str().to_lowercase().contains(q)
-            && !a.kind.as_str().to_lowercase().contains(q)
-            && !a.canonical_name.to_lowercase().contains(q)
+            && !contains_ascii_ci(&a.path, q)
+            && !contains_ascii_ci(a.harness.as_str(), q)
+            && !contains_ascii_ci(a.kind.as_str(), q)
+            && !contains_ascii_ci(&a.canonical_name, q)
         {
             continue;
         }
@@ -881,9 +994,9 @@ fn render_doctor(ui: &mut egui::Ui, bundle: Option<&AiAuditBundle>, q: &str, pal
     }
     for d in &bundle.doctor.diagnostics {
         if !q.is_empty()
-            && !d.path.to_lowercase().contains(q)
-            && !d.rule_id.to_lowercase().contains(q)
-            && !d.message.to_lowercase().contains(q)
+            && !contains_ascii_ci(&d.path, q)
+            && !contains_ascii_ci(&d.rule_id, q)
+            && !contains_ascii_ci(&d.message, q)
         {
             continue;
         }
