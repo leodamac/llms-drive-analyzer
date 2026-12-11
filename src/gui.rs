@@ -402,7 +402,10 @@ impl eframe::App for LlmsAnalyzerApp {
                 ui.add_space(10.0);
             }
             // KPI Summary Strip + Contextual Export Bar
-            if let Some(bundle) = &self.bundle {
+            let is_audit_page =
+                matches!(self.page, NavPage::Artifacts | NavPage::Doctor | NavPage::Drift);
+            if is_audit_page {
+                if let Some(bundle) = &self.bundle {
                 ui.horizontal_wrapped(|ui| {
                     kpi_card(ui, "ARTIFACTS", &bundle.scan.total_artifacts.to_string(), pal.accent, pal);
                     kpi_card(
@@ -482,7 +485,9 @@ impl eframe::App for LlmsAnalyzerApp {
                 ui.add_space(8.0);
             }
 
-            if matches!(self.page, NavPage::Artifacts | NavPage::Doctor | NavPage::Drift) {
+            }
+
+            if is_audit_page && self.bundle.is_some() {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.filter)
@@ -640,7 +645,15 @@ fn render_artifacts(
     pal: Palette,
 ) {
     let Some(bundle) = bundle else {
-        ui.label(RichText::new("Click 'Scan AI (Normal)' or 'Deep Scan (All Drives)' to start.").color(pal.muted));
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("No AI audit results yet").strong().size(16.0));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Use 'Run AI Scan' in the sidebar to discover harnesses, MCPs, skills, rules, and drift.")
+                    .color(pal.muted),
+            );
+        });
         return;
     };
     let mut matched = 0usize;
@@ -668,13 +681,19 @@ fn render_artifacts(
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&a.canonical_name).strong());
-                    ui.label(RichText::new(a.harness.as_str()).color(pal.accent).small());
-                    ui.label(RichText::new(a.kind.as_str()).color(pal.purple).small());
-                    ui.label(RichText::new(a.scope.as_str()).color(pal.green).small());
-                    if a.is_symlink {
-                        ui.label(RichText::new("[SYMLINK]").color(pal.amber).small());
-                    }
-                    ui.label(RichText::new(format!("~{} tok", a.tokens_est)).color(pal.muted).small());
+                    let sym = if a.is_symlink { " · SYMLINK" } else { "" };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} · {} · ~{} tok{}",
+                            a.harness.as_str(),
+                            a.kind.as_str(),
+                            a.scope.as_str(),
+                            a.tokens_est,
+                            sym
+                        ))
+                        .small()
+                        .color(pal.muted),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Copy Path").clicked() {
                             ui.ctx().copy_text(a.path.clone());
