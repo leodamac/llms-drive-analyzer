@@ -290,8 +290,11 @@ fn validate_skill(a: &AiArtifact, out: &mut Vec<ConfigDiagnostic>) {
             DiagSeverity::Warning,
             "SKILL004-OVERSIZED",
             a,
-            format!("SKILL.md has {} lines (~{} tokens), exceeding the 500-line guideline.", a.lines, a.tokens_est),
-            "Split reference material into `./docs/*.md` files linked from SKILL.md.",
+            format!(
+                "SKILL.md has {} lines (~{} tokens), exceeding the 500-line Agent Skills guideline (dilutes attention when activated).",
+                a.lines, a.tokens_est
+            ),
+            "Move dense reference tables/specs into `references/*.md` (1 level deep) and link them from SKILL.md (Progressive Disclosure Level 3).",
         );
     }
 }
