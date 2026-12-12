@@ -3,6 +3,14 @@ param([string]$Installer, [string]$Binary)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('Drive Analyzer setup test ' + [Guid]::NewGuid())
 $repo = Split-Path -Parent $PSScriptRoot
+$installerSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'llms-drive-analyzer.iss') -Raw
+$taskSection = [regex]::Match($installerSource, '(?ims)^\[Tasks\]\s*\r?\n(?<body>.*?)(?=^\[|\z)').Groups['body'].Value
+$wizardClients = @(
+    foreach ($task in [regex]::Matches($taskSection, '(?im)^\s*Name\s*:\s*"mcp_([^"]+)"')) {
+        $task.Groups[1].Value.Replace('_', '-')
+    }
+)
+if (!$wizardClients.Count) { throw 'No MCP client tasks found in the installer.' }
 $originalEnvironment = @{}
 foreach ($name in @('USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'CODEX_HOME')) {
     $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -46,7 +54,7 @@ try {
             $environmentKey.SetValue('Path', $baseline, 'ExpandString')
             $tasks = 'addtopath'
             if ($type -eq 'full') {
-                $tasks += ',mcp_codex,mcp_antigravity,mcp_claude-code'
+                $tasks += ',mcp_codex,mcp_antigravity,mcp_claude_code'
                 New-Item -ItemType Directory -Path $env:CODEX_HOME | Out-Null
                 [IO.File]::WriteAllText($codex, $codexOriginal)
             }
@@ -122,8 +130,12 @@ try {
             [IO.File]::WriteAllText($vsCode, $vsCodeOriginal)
             [IO.File]::WriteAllText($zed, '{"theme":"original"}')
 
+            # Exercise every wizard client against the real dispatcher. Codex
+            # requires a real application binary and is exercised above.
+            $clients = @($wizardClients | Where-Object { $_ -ne 'codex' })
+            $clients += 'antigravity-plugin', 'claude-plugin'
+            & $script -Targets ($clients -join ',')
             & $script -Targets '1,2,3,4,5,7'
-            & $script -Targets '2,3,5'
             $cursorConfig = Get-Content -LiteralPath $cursor -Raw | ConvertFrom-Json
             Assert-True ($cursorConfig.mcpServers.'llms-drive-analyzer'.command -ceq $exe) 'MCP did not reference installed binary'
             Assert-True ($cursorConfig.mcpServers.other.command -eq 'keep') 'An unrelated MCP entry changed'

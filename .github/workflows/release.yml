@@ -39,6 +39,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Validate Inno Setup entry names
+        shell: pwsh
+        run: |
+          $section = ''
+          $lineNumber = 0
+          foreach ($line in Get-Content installer/llms-drive-analyzer.iss) {
+            $lineNumber++
+            if ($line -match '^\s*;') { continue }
+            if ($line -match '^\s*\[([^\]]+)\]') {
+              $section = $Matches[1]
+            } elseif ($section -in 'Types', 'Components', 'Tasks' -and
+                      $line -match '(?:^|;)\s*Name\s*:\s*(?:"([^"]*)"|([^;]*))') {
+              $name = ($Matches[1] + $Matches[2]).Trim()
+              if ($name -notmatch '^[a-z_][a-z0-9_]*(?:[/\\][a-z0-9_]+)*$' -or
+                  $name -in 'not', 'and', 'or') {
+                throw "Invalid Inno Setup name '$name' in [$section] at line $lineNumber."
+              }
+            }
+          }
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,16 +73,13 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo test --locked
 
       - name: Test Windows integration ownership
         shell: powershell
-        run: |
-          cargo build --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\installer\test-installation.ps1 -Binary .\target\debug\llms-drive-analyzer.exe
+        run: .\installer\test-installation.ps1
 
-  # Runs ONLY on merge/push to main: auto-computes next SemVer from Conventional Commits,
+  # Computes the next SemVer on pushes to main and manual runs on main,
   # builds and publishes one Windows installer.
   release:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
@@ -77,7 +94,9 @@ jobs:
         id: semver
         shell: pwsh
         run: |
-          $lastTag = (git tag --list "v*" --sort=-v:refname | Select-Object -First 1)
+          $tags = git tag --list "v*" --sort=-v:refname
+          if ($LASTEXITCODE -ne 0) { throw "git tag failed with exit code $LASTEXITCODE." }
+          $lastTag = $tags | Select-Object -First 1
           if ([string]::IsNullOrWhiteSpace($lastTag)) {
             $major = 0; $minor = 1; $patch = 0
             $range = "HEAD"
@@ -90,6 +109,7 @@ jobs:
           }
 
           $commits = git log $range --pretty=format:"%s%n%b---END---"
+          if ($LASTEXITCODE -ne 0) { throw "git log failed with exit code $LASTEXITCODE." }
           if ([string]::IsNullOrWhiteSpace($commits)) {
             "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             Write-Host "No new commits since $lastTag."
@@ -105,7 +125,7 @@ jobs:
             $bump = "patch"; $patch += 1
           }
 
-          if ($bump -eq "none" -and "${{ github.event_name }}" -ne "workflow_dispatch") {
+          if ($bump -eq "none" -and $env:GITHUB_EVENT_NAME -ne "workflow_dispatch") {
             "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             Write-Host "No feat/fix/perf/security/breaking commits since $lastTag. Skipping release."
             exit 0
@@ -122,8 +142,6 @@ jobs:
       - name: Setup Rust toolchain
         if: steps.semver.outputs.should_release == 'true'
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Cargo artifacts
         if: steps.semver.outputs.should_release == 'true'
@@ -131,27 +149,35 @@ jobs:
         with:
           shared-key: "llms-drive-analyzer-win"
 
-      - name: Run Clippy & Tests
+      - name: Run tests
         if: steps.semver.outputs.should_release == 'true'
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test --verbose
+        run: cargo test --locked
 
       - name: Build release binary
         if: steps.semver.outputs.should_release == 'true'
         env:
           APP_VERSION: ${{ steps.semver.outputs.version }}
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Build native Windows Setup Installer (.exe via Inno Setup)
         if: steps.semver.outputs.should_release == 'true'
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.semver.outputs.version }}
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
             choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Chocolatey failed to install Inno Setup (exit code $LASTEXITCODE)." }
           }
-          & $iscc "/DAppVersion=${{ steps.semver.outputs.version }}" "installer\llms-drive-analyzer.iss"
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            throw "Inno Setup compiler is missing at '$iscc'."
+          }
+          & $iscc "/DAppVersion=$env:APP_VERSION" "installer\llms-drive-analyzer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed (exit code $LASTEXITCODE)." }
+          if (-not (Test-Path -LiteralPath 'target\release\llms-drive-analyzer-setup.exe' -PathType Leaf)) {
+            throw 'Inno Setup did not produce the expected installer.'
+          }
 
       - name: Verify Windows installer components
         if: steps.semver.outputs.should_release == 'true'
