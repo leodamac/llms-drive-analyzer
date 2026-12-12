@@ -39,8 +39,8 @@ Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription
 Name: "addtopath"; Description: "Add install directory to User &PATH"; GroupDescription: "System Integration:"; Flags: unchecked
 Name: "mcp_codex"; Description: "Codex"; GroupDescription: "Register the MCP server in these clients:"; Components: ide; Flags: unchecked
 Name: "mcp_antigravity"; Description: "Google Antigravity"; GroupDescription: "Register the MCP server in these clients:"; Components: ide; Flags: unchecked
-Name: "mcp_claude-code"; Description: "Claude Code"; GroupDescription: "Register the MCP server in these clients:"; Components: ide; Flags: unchecked
-Name: "mcp_claude-desktop"; Description: "Claude Desktop"; GroupDescription: "Register the MCP server in these clients:"; Components: ide; Flags: unchecked
+Name: "mcp_claude_code"; Description: "Claude Code"; GroupDescription: "Register the MCP server in these clients:"; Components: ide; Flags: unchecked
+Name: "mcp_claude_desktop"; Description: "Claude Desktop"; GroupDescription: "Register the MCP server in these clients:"; Components: ide; Flags: unchecked
 Name: "mcp_cursor"; Description: "Cursor"; GroupDescription: "Register the MCP server in these clients:"; Components: ide; Flags: unchecked
 Name: "mcp_windsurf"; Description: "Windsurf"; GroupDescription: "Register the MCP server in these clients:"; Components: ide; Flags: unchecked
 Name: "mcp_vscode"; Description: "VS Code / GitHub Copilot"; GroupDescription: "Register the MCP server in these clients:"; Components: ide; Flags: unchecked
@@ -81,6 +81,7 @@ begin
       if Pos('mcp_', Tasks.Strings[I]) = 1 then
       begin
         Client := Copy(Tasks.Strings[I], 5, Length(Tasks.Strings[I]));
+        StringChangeEx(Client, '_', '-', True);
         if Clients <> '' then
           Clients := Clients + ',';
         Clients := Clients + Client;
